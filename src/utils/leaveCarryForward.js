@@ -1,5 +1,15 @@
 const { Op } = require("sequelize");
 const dayjs = require("dayjs");
+const utc = require("dayjs/plugin/utc");
+const timezone = require("dayjs/plugin/timezone");
+
+dayjs.extend(utc);
+dayjs.extend(timezone);
+
+// Leave dates are business dates in the company's timezone. Timestamps such as
+// start_date (stored as local midnight, e.g. 2026-06-14T18:30:00Z for 15 Jun IST)
+// must be read in this zone, never in the server's zone or UTC.
+const APP_TIMEZONE = process.env.APP_TIMEZONE || "Asia/Kolkata";
 
 const MONTH_NAMES = [
   "january",
@@ -24,7 +34,9 @@ const parseLeaveOn = (leaveOn) => {
   if (typeof leaveOn === "string") {
     try {
       const parsed = JSON.parse(leaveOn);
-      return Array.isArray(parsed) ? parsed : [];
+      if (Array.isArray(parsed)) return parsed;
+      // leave_on is occasionally double-encoded (a JSON string inside JSONB)
+      return typeof parsed === "string" ? parseLeaveOn(parsed) : [];
     } catch (error) {
       return [];
     }
@@ -32,7 +44,42 @@ const parseLeaveOn = (leaveOn) => {
   return [];
 };
 
+/**
+ * Normalise a date-only string ("2026-06-15") or a timestamp to "YYYY-MM-DD"
+ * in the company's timezone. Returns null when invalid.
+ */
+const toDateKey = (value) => {
+  if (!value) return null;
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value.trim())) {
+    return value.trim();
+  }
+  const parsed = dayjs(value);
+  if (!parsed.isValid()) return null;
+  return parsed.tz(APP_TIMEZONE).format("YYYY-MM-DD");
+};
+
+const dateKeyYear = (key) => Number(key.slice(0, 4));
+const dateKeyMonth = (key) => Number(key.slice(5, 7)) - 1;
+
+const getDayCount = (day) => Number(day.count ?? (day.day === "full" ? 1 : 0.5)) || 0;
+
+/** Every leave day of a request as { key: "YYYY-MM-DD", count }. */
+const getLeaveDayEntries = (leave) => {
+  const leaveOn = parseLeaveOn(leave.leave_on);
+  if (leaveOn.length > 0) {
+    return leaveOn
+      .map((day) => ({ key: toDateKey(day.date), count: getDayCount(day) }))
+      .filter((day) => day.key);
+  }
+  // Legacy rows without day detail: book everything on the start date.
+  const key = toDateKey(leave.start_date);
+  return key ? [{ key, count: Number(leave.total_days || 0) }] : [];
+};
+
 const addLeaveRequestToMonthlyMap = (monthlyByEmployeeAndType, leave, year) => {
+  // Only policy leave counts towards entitlement, availed and deduction.
+  // Floating (restricted holiday) and extra-work leave are tracked separately.
+  if (leave.request_type && leave.request_type !== "policy") return;
   const employeeId = Number(leave.employee_id);
   const leaveTypeId = Number(leave.leave_type_id);
   if (!employeeId || !leaveTypeId) return;
@@ -44,26 +91,10 @@ const addLeaveRequestToMonthlyMap = (monthlyByEmployeeAndType, leave, year) => {
     monthlyByEmployeeAndType[employeeId][leaveTypeId] = Array(12).fill(0);
   }
 
-  const leaveOn = parseLeaveOn(leave.leave_on);
-  if (leaveOn.length > 0) {
-    for (const day of leaveOn) {
-      const dayDate = new Date(day.date);
-      if (Number.isNaN(dayDate.getTime()) || dayDate.getFullYear() !== year) {
-        continue;
-      }
-      const count = Number(day.count ?? (day.day === "full" ? 1 : 0.5)) || 0;
-      monthlyByEmployeeAndType[employeeId][leaveTypeId][dayDate.getMonth()] += count;
-    }
-    return;
+  for (const day of getLeaveDayEntries(leave)) {
+    if (dateKeyYear(day.key) !== year) continue;
+    monthlyByEmployeeAndType[employeeId][leaveTypeId][dateKeyMonth(day.key)] += day.count;
   }
-
-  const startDate = new Date(leave.start_date);
-  if (Number.isNaN(startDate.getTime()) || startDate.getFullYear() !== year) {
-    return;
-  }
-
-  monthlyByEmployeeAndType[employeeId][leaveTypeId][startDate.getMonth()] +=
-    Number(leave.total_days || 0);
 };
 
 const buildMonthlyLeaveMap = (leaveRequests, year) => {
@@ -74,13 +105,27 @@ const buildMonthlyLeaveMap = (leaveRequests, year) => {
   return monthlyByEmployeeAndType;
 };
 
+/**
+ * First month (0-11) of `year` in which the employee earns entitlement.
+ * Accrual starts in the joining month; 12 means no accrual in that year.
+ */
+const getAccrualStartMonth = (joiningDate, year) => {
+  const key = toDateKey(joiningDate);
+  if (!key) return 0;
+  const joinYear = dateKeyYear(key);
+  if (joinYear < year) return 0;
+  if (joinYear > year) return 12;
+  return dateKeyMonth(key);
+};
+
 const calculatePolicyMonths = ({
   monthlyAvailed,
   annualDays,
   startMonth = 0,
   endMonth = 11,
+  accrualStartMonth = 0,
 }) => {
-  const monthlyEntitlement = Number(annualDays || 0) / 12;
+  const monthlyRate = Number(annualDays || 0) / 12;
   const monthResults = Array(12)
     .fill(null)
     .map(() => ({
@@ -92,10 +137,12 @@ const calculatePolicyMonths = ({
 
   let carriedForward = 0;
   for (let monthIndex = startMonth; monthIndex <= endMonth; monthIndex += 1) {
+    // Cycle reset: unused leave lapses at the end of June and December.
     if (monthIndex === 0 || monthIndex === 6 || monthIndex === startMonth) {
       carriedForward = 0;
     }
 
+    const monthlyEntitlement = monthIndex >= accrualStartMonth ? monthlyRate : 0;
     const availed = Number(monthlyAvailed?.[monthIndex] || 0);
     const available = monthlyEntitlement + carriedForward;
     const deduction = Math.max(0, availed - available);
@@ -111,6 +158,12 @@ const calculatePolicyMonths = ({
       monthly_entitlement: roundLeave(monthlyEntitlement),
       previous_remaining_leave: roundLeave(carriedForward),
     };
+    // Unrounded entitlement, kept out of JSON, so cycle/annual totals add up to
+    // exactly annual_days (e.g. 20 days -> 20, not 12 x 1.67 = 20.04).
+    Object.defineProperty(monthResults[monthIndex], "exact_entitlement", {
+      value: monthlyEntitlement,
+      enumerable: false,
+    });
     carriedForward = remaining;
   }
 
@@ -133,26 +186,54 @@ const buildEmployeeMonthlyAvailedMap = (leaveRequests, year) => {
   return monthlyByEmployee;
 };
 
-const getPeriodLeaveStats = ({ monthResults, startMonth, endMonth, total }) => {
+/**
+ * Cycle totals. `asOfMonth` is the current month index for the year being
+ * reported (12 = year finished, -1 = year not started).
+ *  - remaining: balance available right now (as of the current month) for the
+ *    running cycle; 0 for a finished cycle (reset) or a cycle not yet started.
+ *  - lapsed: unused leave forfeited at the end of a finished cycle.
+ */
+const getPeriodLeaveStats = ({ monthResults, startMonth, endMonth, asOfMonth }) => {
   const months = monthResults.slice(startMonth, endMonth + 1);
-  const availed = months.reduce(
-    (sum, month) => sum + Number(month.availed || 0),
-    0
-  );
-  const used = months.reduce((sum, month) => sum + Number(month.used || 0), 0);
-  const deduction = months.reduce(
-    (sum, month) => sum + Number(month.deduction || 0),
+  const sum = (field) => months.reduce((total, month) => total + Number(month[field] || 0), 0);
+  const entitlement = months.reduce(
+    (total, month) => total + Number(month.exact_entitlement ?? month.monthly_entitlement ?? 0),
     0
   );
   const lastMonth = months[months.length - 1] || {};
 
+  let remaining = 0;
+  let lapsed = 0;
+  if (asOfMonth > endMonth) {
+    lapsed = Number(lastMonth.remaining || 0);
+  } else if (asOfMonth >= startMonth) {
+    remaining = Number(monthResults[asOfMonth]?.remaining || 0);
+  }
+
   return {
-    total: roundLeave(total),
-    availed: roundLeave(availed),
-    used: roundLeave(used),
-    deduction: roundLeave(deduction),
-    remaining: roundLeave(Number(lastMonth.remaining || 0)),
+    total: roundLeave(entitlement),
+    availed: roundLeave(sum("availed")),
+    used: roundLeave(sum("used")),
+    deduction: roundLeave(sum("deduction")),
+    remaining: roundLeave(remaining),
+    lapsed: roundLeave(lapsed),
+    // Months of this cycle with a deduction, most recent first (month: 1-12).
+    deduction_months: months
+      .map((month, index) => ({
+        month: startMonth + index + 1,
+        month_name: MONTH_NAMES[startMonth + index],
+        deduction: roundLeave(month.deduction),
+      }))
+      .filter((month) => month.deduction > 0)
+      .reverse(),
   };
+};
+
+const getAsOfMonthForYear = (year, asOfDate) => {
+  const asOfKey = toDateKey(asOfDate) || toDateKey(new Date());
+  const asOfYear = dateKeyYear(asOfKey);
+  if (year === asOfYear) return dateKeyMonth(asOfKey);
+  return year < asOfYear ? 12 : -1;
 };
 
 const buildAggregateLeaveStats = ({
@@ -161,6 +242,7 @@ const buildAggregateLeaveStats = ({
   leaveRequests,
   year,
   asOfDate = new Date(),
+  joiningDate,
 }) => {
   const employeeId = Number(employee_id);
   const annualTotal = employeeLeaves.reduce(
@@ -172,20 +254,21 @@ const buildAggregateLeaveStats = ({
   const monthResults = calculatePolicyMonths({
     monthlyAvailed,
     annualDays: annualTotal,
+    accrualStartMonth: getAccrualStartMonth(joiningDate, year),
   });
-  const currentMonth = new Date(asOfDate).getMonth();
-  const isFirstCycle = currentMonth < 6;
+  const asOfMonth = getAsOfMonthForYear(year, asOfDate);
+  const isFirstCycle = asOfMonth >= 0 && asOfMonth < 6;
   const firstCycle = getPeriodLeaveStats({
     monthResults,
     startMonth: 0,
     endMonth: 5,
-    total: annualTotal / 2,
+    asOfMonth,
   });
   const secondCycle = getPeriodLeaveStats({
     monthResults,
     startMonth: 6,
     endMonth: 11,
-    total: annualTotal / 2,
+    asOfMonth,
   });
 
   return {
@@ -193,11 +276,13 @@ const buildAggregateLeaveStats = ({
     monthlyAvailed,
     monthResults,
     yearly: {
-      total: roundLeave(annualTotal),
+      total: roundLeave(firstCycle.total + secondCycle.total),
       availed: roundLeave(firstCycle.availed + secondCycle.availed),
       used: roundLeave(firstCycle.used + secondCycle.used),
       deduction: roundLeave(firstCycle.deduction + secondCycle.deduction),
+      // Only the running cycle's balance is usable; finished cycles reset to 0.
       remaining: roundLeave(firstCycle.remaining + secondCycle.remaining),
+      lapsed: roundLeave(firstCycle.lapsed + secondCycle.lapsed),
     },
     firstCycle,
     secondCycle,
@@ -252,6 +337,7 @@ const buildLeaveMonthlySummaryRecords = ({ employees, employeeLeaves, leaveReque
     const policyResults = calculatePolicyMonths({
       monthlyAvailed,
       annualDays,
+      accrualStartMonth: getAccrualStartMonth(employee.date_of_joining, year),
     });
 
     policyResults.forEach((monthResult, monthIndex) => {
@@ -286,21 +372,83 @@ const buildLeaveMonthlySummaryRecords = ({ employees, employeeLeaves, leaveReque
   return { summaries, records };
 };
 
-const getYearRangeWhere = (year) => {
-  const startOfYear = new Date(`${year}-01-01T00:00:00.000Z`);
-  const endOfYear = new Date(`${year}-12-31T23:59:59.999Z`);
+/**
+ * Overlap condition for requests whose dates may touch [from, to].
+ * The window is padded by a day on each side because start/end are stored as
+ * local-midnight timestamps (1 Jan IST = 31 Dec 18:30 UTC). Callers count
+ * individual leave days by date key, so the padding never double counts.
+ */
+const getDateRangeOverlapWhere = (from, to) => {
+  const start = dayjs(from).subtract(1, "day").toDate();
+  const end = dayjs(to).add(1, "day").toDate();
   return {
     [Op.or]: [
-      { start_date: { [Op.between]: [startOfYear, endOfYear] } },
-      { end_date: { [Op.between]: [startOfYear, endOfYear] } },
+      { start_date: { [Op.between]: [start, end] } },
+      { end_date: { [Op.between]: [start, end] } },
       {
         [Op.and]: [
-          { start_date: { [Op.lte]: startOfYear } },
-          { end_date: { [Op.gte]: endOfYear } },
+          { start_date: { [Op.lte]: start } },
+          { end_date: { [Op.gte]: end } },
         ],
       },
     ],
   };
+};
+
+const getYearRangeWhere = (year) =>
+  getDateRangeOverlapWhere(
+    new Date(`${year}-01-01T00:00:00.000Z`),
+    new Date(`${year}-12-31T23:59:59.999Z`)
+  );
+
+/**
+ * Per-leave-type balance for the running cycle as of `asOfDate`:
+ * cycle entitlement for the type (pro-rated from the joining month) minus the
+ * days of that type availed in the cycle up to the current month.
+ */
+const buildTypeBalances = ({
+  employeeLeaves,
+  leaveRequests,
+  employee_id,
+  asOfDate = new Date(),
+  joiningDate,
+}) => {
+  const asOfKey = toDateKey(asOfDate) || toDateKey(new Date());
+  const year = dateKeyYear(asOfKey);
+  const currentMonth = dateKeyMonth(asOfKey);
+  const cycleStartMonth = currentMonth < 6 ? 0 : 6;
+  const accrualStartMonth = getAccrualStartMonth(joiningDate, year);
+  const eligibleMonths = Math.max(
+    0,
+    cycleStartMonth + 6 - Math.max(cycleStartMonth, accrualStartMonth)
+  );
+  const monthlyByType = buildMonthlyLeaveMap(leaveRequests, year)[Number(employee_id)] || {};
+
+  const balances = {};
+  for (const employeeLeave of employeeLeaves) {
+    const monthlyAvailed = monthlyByType[Number(employeeLeave.leave_id)] || Array(12).fill(0);
+    const leaveUsed = monthlyAvailed
+      .slice(cycleStartMonth, currentMonth + 1)
+      .reduce((sum, value) => sum + Number(value || 0), 0);
+    const cycleEntitlement = (Number(employeeLeave.leave_count || 0) / 12) * eligibleMonths;
+    const policyUsed = Math.min(leaveUsed, cycleEntitlement);
+    balances[Number(employeeLeave.leave_id)] = {
+      leave_used: roundLeave(policyUsed),
+      leave_remaing: roundLeave(Math.max(0, cycleEntitlement - policyUsed)),
+    };
+  }
+  return balances;
+};
+
+/** Overwrite stored (possibly stale) per-type balances in a response payload. */
+const applyTypeBalances = (employeeLeaves, balances) => {
+  for (const employeeLeave of employeeLeaves || []) {
+    const balance = balances[Number(employeeLeave.leave_id)];
+    if (!balance) continue;
+    const target = employeeLeave.dataValues || employeeLeave;
+    target.leave_used = balance.leave_used;
+    target.leave_remaing = balance.leave_remaing;
+  }
 };
 
 const recomputeEmployeeLeaveBalance = async ({
@@ -311,13 +459,12 @@ const recomputeEmployeeLeaveBalance = async ({
   leaveRequestRepos,
   transaction,
   asOfDate = new Date(),
+  joiningDate,
 }) => {
-  const asOf = dayjs(asOfDate);
-  const year = asOf.year();
-  const currentMonth = asOf.month();
-  const cycleStartMonth = currentMonth < 6 ? 0 : 6;
-  const cycleStart = new Date(year, cycleStartMonth, 1);
-  const currentMonthEnd = asOf.endOf("month").toDate();
+  const asOfKey = toDateKey(asOfDate);
+  const year = dateKeyYear(asOfKey);
+  const cycleStartMonth = dateKeyMonth(asOfKey) < 6 ? 0 : 6;
+  const cycleStart = dayjs.tz(`${year}-${String(cycleStartMonth + 1).padStart(2, "0")}-01`, APP_TIMEZONE);
 
   const leaveWhere = { company_id, employee_id };
   if (leave_id) {
@@ -328,41 +475,35 @@ const recomputeEmployeeLeaveBalance = async ({
     where: leaveWhere,
     transaction,
   });
+  if (employeeLeaves.length === 0) return;
+
+  const leaveRequests = await leaveRequestRepos.findAll({
+    where: {
+      company_id,
+      employee_id,
+      leave_type_id: employeeLeaves.map((leave) => leave.leave_id),
+      status: "approved",
+      request_type: "policy",
+      ...getDateRangeOverlapWhere(
+        cycleStart.toDate(),
+        dayjs(asOfDate).tz(APP_TIMEZONE).endOf("month").toDate()
+      ),
+    },
+    transaction,
+  });
+
+  const balances = buildTypeBalances({
+    employeeLeaves,
+    leaveRequests,
+    employee_id,
+    asOfDate,
+    joiningDate,
+  });
 
   for (const employeeLeave of employeeLeaves) {
-    const leaveRequests = await leaveRequestRepos.findAll({
-      where: {
-        company_id,
-        employee_id,
-        leave_type_id: employeeLeave.leave_id,
-        status: "approved",
-        request_type: "policy",
-        [Op.or]: [
-          { start_date: { [Op.between]: [cycleStart, currentMonthEnd] } },
-          { end_date: { [Op.between]: [cycleStart, currentMonthEnd] } },
-          {
-            [Op.and]: [
-              { start_date: { [Op.lte]: cycleStart } },
-              { end_date: { [Op.gte]: currentMonthEnd } },
-            ],
-          },
-        ],
-      },
-      transaction,
-    });
-
-    const monthlyAvailed = buildMonthlyLeaveMap(leaveRequests, year)[employee_id]?.[
-      employeeLeave.leave_id
-    ] || Array(12).fill(0);
-
-    const leaveUsed = monthlyAvailed
-      .slice(cycleStartMonth, currentMonth + 1)
-      .reduce((sum, value) => sum + Number(value || 0), 0);
-    const cycleEntitlement = Number(employeeLeave.leave_count || 0) / 2;
-    const policyUsed = Math.min(leaveUsed, cycleEntitlement);
-
-    employeeLeave.leave_remaing = roundLeave(Math.max(0, cycleEntitlement - policyUsed));
-    employeeLeave.leave_used = roundLeave(policyUsed);
+    const balance = balances[Number(employeeLeave.leave_id)];
+    employeeLeave.leave_remaing = balance.leave_remaing;
+    employeeLeave.leave_used = balance.leave_used;
     await employeeLeave.save({ transaction });
   }
 };
@@ -429,7 +570,7 @@ const recomputeEmployeeYearlyLeaveSummaryRecords = async ({
   const [employees, employeeLeaves, leaveRequests] = await Promise.all([
     employeeRepos.findAll({
       where: employeeWhere,
-      attributes: ["id", "first_name", "last_name", "department_id"],
+      attributes: ["id", "first_name", "last_name", "department_id", "date_of_joining"],
       transaction,
     }),
     employeLeaveRepos.findAll({
@@ -458,15 +599,34 @@ const recomputeEmployeeYearlyLeaveSummaryRecords = async ({
   return records;
 };
 
+/** Calendar years touched by a leave request's days (e.g. 31 Dec – 1 Jan). */
+const getLeaveRequestYears = (leave) => {
+  const years = new Set(getLeaveDayEntries(leave).map((day) => dateKeyYear(day.key)));
+  if (years.size === 0) {
+    const key = toDateKey(leave.start_date);
+    if (key) years.add(dateKeyYear(key));
+  }
+  return [...years];
+};
+
 module.exports = {
+  APP_TIMEZONE,
   MONTH_NAMES,
+  applyTypeBalances,
   buildAggregateLeaveStats,
   buildMonthlyLeaveMap,
   buildLeaveMonthlySummaryRecords,
+  buildTypeBalances,
   calculatePolicyMonths,
+  getAccrualStartMonth,
+  getDateRangeOverlapWhere,
+  getLeaveDayEntries,
+  getLeaveRequestYears,
   getYearRangeWhere,
+  parseLeaveOn,
   recomputeEmployeeLeaveBalance,
   recomputeEmployeeYearlyLeaveSummaryRecords,
   roundLeave,
   syncLeaveMonthlySummaryRecords,
+  toDateKey,
 };

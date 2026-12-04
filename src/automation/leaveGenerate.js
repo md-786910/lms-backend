@@ -1,7 +1,16 @@
 require("dotenv").config();
 const db = require("../models");
-const { Op } = require("sequelize");
-const { leaveRequestRepos, employeeRepos, companyRepos } = require("../repository/base");
+const {
+  leaveRequestRepos,
+  employeeRepos,
+  employeLeaveRepos,
+  companyRepos,
+} = require("../repository/base");
+const {
+  MONTH_NAMES,
+  buildLeaveMonthlySummaryRecords,
+  getYearRangeWhere,
+} = require("../utils/leaveCarryForward");
 const sendEmail = require("../utils/sendMail");
 const buildHtmlReport = require("../utils/leaveReportTemplate");
 const { getMonthRange } = require("../config/appConfig");
@@ -9,7 +18,7 @@ const { getMonthRange } = require("../config/appConfig");
 async function generateApprovedLeaveSummary() {
   try {
     const range = getMonthRange("previous");
-    const { startDate, endDate, monthName, year } = range;
+    const { monthName, year } = range;
 
     const companies = await companyRepos.findAll({
       // You can add more filtering here if needed, 
@@ -19,48 +28,45 @@ async function generateApprovedLeaveSummary() {
     for (const company of companies) {
       console.log(`Processing report for company: ${company.company_name} (ID: ${company.id})`);
 
-      // Get all active employees for this company with their leave totals
-      const results = await employeeRepos.findAll({
-        where: {
-          is_active: true,
-          company_id: company.id,
-        },
-        attributes: [
-          "id",
-          "first_name",
-          "last_name",
-          "email",
-          [
-            db.sequelize.fn(
-              "COALESCE",
-              db.sequelize.fn(
-                "SUM",
-                db.sequelize.col("leaveRequests.total_days")
-              ),
-              0
-            ),
-            "total_leave",
-          ],
-        ],
-        include: [
-          {
-            model: leaveRequestRepos,
-            as: "leaveRequests",
-            attributes: [],
-            required: false,
-            where: {
-              status: "approved",
-              start_date: {
-                [Op.gte]: startDate,
-                [Op.lt]: endDate,
-              },
-            },
+      // Leave availed and deduction for the month, using the same carry-forward
+      // policy (monthly entitlement, cycle reset) as the app's leave summaries.
+      const [employees, employeeLeaves, leaveRequests] = await Promise.all([
+        employeeRepos.findAll({
+          where: { is_active: true, company_id: company.id },
+          attributes: ["id", "first_name", "last_name", "email", "department_id", "date_of_joining"],
+        }),
+        employeLeaveRepos.findAll({ where: { company_id: company.id } }),
+        leaveRequestRepos.findAll({
+          where: {
+            company_id: company.id,
+            status: "approved",
+            request_type: "policy",
+            ...getYearRangeWhere(year),
           },
-        ],
-        group: ["Employee.id"],
-        order: [[db.sequelize.literal("total_leave"), "DESC"]],
-        raw: false,
+        }),
+      ]);
+      const { summaries } = buildLeaveMonthlySummaryRecords({
+        employees,
+        employeeLeaves,
+        leaveRequests,
+        year,
       });
+      const monthKey = MONTH_NAMES[range.monthIndex];
+      const employeeById = new Map(employees.map((e) => [Number(e.id), e]));
+      const results = summaries
+        .map((summary) => {
+          const employee = employeeById.get(summary.employee_id);
+          return {
+            employee_id: summary.employee_id,
+            first_name: employee?.first_name,
+            last_name: employee?.last_name,
+            email: employee?.email,
+            total_leave: summary[monthKey] || 0,
+            leave_availed: summary[monthKey] || 0,
+            leave_deduction: summary[`${monthKey}_deduction`] || 0,
+          };
+        })
+        .sort((a, b) => b.leave_availed - a.leave_availed || b.leave_deduction - a.leave_deduction);
 
       if (results.length === 0) {
         console.log(`No employees found for company ${company.company_name}. Skipping email.`);

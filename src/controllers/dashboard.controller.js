@@ -19,6 +19,7 @@ const sendEmail = require("../utils/sendMail");
 const buildHtmlReport = require("../utils/leaveReportTemplate");
 const {
   buildLeaveMonthlySummaryRecords,
+  getLeaveDayEntries,
   getYearRangeWhere,
   syncLeaveMonthlySummaryRecords,
 } = require("../utils/leaveCarryForward");
@@ -33,7 +34,7 @@ const getMonthlyLeaveSummaryRows = async ({ company_id, range }) => {
         company_id,
         is_suspended: false,
       },
-      attributes: ["id", "first_name", "last_name", "department_id"],
+      attributes: ["id", "first_name", "last_name", "department_id", "date_of_joining"],
       order: [["first_name", "ASC"]],
     }),
     employeLeaveRepos.findAll({
@@ -45,6 +46,7 @@ const getMonthlyLeaveSummaryRows = async ({ company_id, range }) => {
       where: {
         company_id,
         status: "approved",
+        request_type: "policy",
         ...getYearRangeWhere(range.year),
       },
     }),
@@ -237,6 +239,11 @@ const getDashboard = catchAsync(async (req, res, next) => {
     distinct: true,
     col: "employee_id",
   });
+  // Only people with an actual leave day today (not every day between start and end).
+  const todayKey = dayjs().tz("Asia/Kolkata").format("YYYY-MM-DD");
+  employeesOnLeaveToday = employeesOnLeaveToday.filter((leave) =>
+    getLeaveDayEntries(leave).some((day) => day.key === todayKey)
+  );
 
   for (const key in employeesOnLeaveToday) {
     const empLeave = await employeLeaveRepos.findOne({

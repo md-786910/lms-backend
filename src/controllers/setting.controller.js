@@ -1,6 +1,7 @@
 const { STATUS_CODE } = require("../constants/statusCode");
 const catchAsync = require("../utils/catchAsync");
 const AppError = require("../utils/appError");
+const db = require("../models");
 const {
   departmentRepos,
   currencyRepos,
@@ -396,11 +397,42 @@ const createLeave = catchAsync(async (req, res, next) => {
     return next(new AppError("company id not found", STATUS_CODE.NOT_FOUND));
   }
   const { type, annual_days } = req.body;
-  const leave = await leaveRepos.create({
-    type,
-    annual_days,
-    company_id,
-  });
+  const transaction = await db.sequelize.transaction();
+  let leave;
+  try {
+    leave = await leaveRepos.create(
+      {
+        type,
+        annual_days,
+        company_id,
+      },
+      { transaction }
+    );
+    // Existing employees get the new leave type too (new employees get it
+    // from initEmployeeLeave), so entitlement always matches Admin Settings.
+    const employees = await employeeRepos.findAll({
+      where: { company_id },
+      attributes: ["id"],
+      transaction,
+    });
+    for (const employee of employees) {
+      await employeLeaveRepos.create(
+        {
+          company_id,
+          employee_id: employee.id,
+          leave_id: leave.id,
+          leave_count: annual_days,
+          leave_type: type,
+          leave_remaing: annual_days,
+        },
+        { transaction }
+      );
+    }
+    await transaction.commit();
+  } catch (error) {
+    await transaction.rollback();
+    throw error;
+  }
   res.status(STATUS_CODE.OK).json({
     status: true,
     message: "Leave created successfully",
@@ -443,9 +475,22 @@ const updateLeave = catchAsync(async (req, res, next) => {
   if (!leave) {
     return next(new AppError("leave not found", STATUS_CODE.NOT_FOUND));
   }
-  leave.type = type;
-  leave.annual_days = annual_days;
-  await leave.save();
+  const transaction = await db.sequelize.transaction();
+  try {
+    leave.type = type;
+    leave.annual_days = annual_days;
+    await leave.save({ transaction });
+    // Keep every employee's entitlement in step with Admin Settings; balances
+    // and deductions are derived from leave_count.
+    await employeLeaveRepos.update(
+      { leave_count: annual_days, leave_type: type },
+      { where: { company_id, leave_id: leave.id }, transaction }
+    );
+    await transaction.commit();
+  } catch (error) {
+    await transaction.rollback();
+    throw error;
+  }
   res.status(STATUS_CODE.OK).json({
     status: true,
     message: "Leave updated successfully",

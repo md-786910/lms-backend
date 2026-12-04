@@ -22,7 +22,7 @@ const updateCreateDesignation = Joi.object({
 
 const updateCreateLeave = Joi.object({
   type: Joi.string().required(),
-  annual_days: Joi.number().required(),
+  annual_days: Joi.number().min(0).required(),
 });
 
 const updateDocumentCategory = Joi.object({

@@ -25,46 +25,24 @@ const eventEmitter = require("../events/eventEmitter");
 const eventObj = require("../events/events");
 const initEmployeeLeave = require("../repository/initEmployeeLeave");
 const {
+  applyTypeBalances,
   buildAggregateLeaveStats,
   buildMonthlyLeaveMap,
+  buildTypeBalances,
+  getLeaveDayEntries,
   getYearRangeWhere,
   roundLeave,
 } = require("../utils/leaveCarryForward");
-const { POLICY_LEAVE_TYPE } = require("../utils/floatingLeave");
+const {
+  POLICY_LEAVE_TYPE,
+  getFloatingLeaveSummary,
+} = require("../utils/floatingLeave");
 
-const parseLeaveOn = (leaveOn) => {
-  if (Array.isArray(leaveOn)) return leaveOn;
-  if (!leaveOn) return [];
-  if (typeof leaveOn === "string") {
-    try {
-      const parsed = JSON.parse(leaveOn);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch (error) {
-      return [];
-    }
-  }
-  return [];
-};
-
-const getYearlyLeaveDays = (leave, year) => {
-  const leaveOn = parseLeaveOn(leave.leave_on);
-  if (leaveOn.length > 0) {
-    return leaveOn.reduce((sum, day) => {
-      const dayDate = new Date(day.date);
-      if (Number.isNaN(dayDate.getTime()) || dayDate.getFullYear() !== year) {
-        return sum;
-      }
-      return sum + Number(day.count ?? (day.day === "full" ? 1 : 0.5));
-    }, 0);
-  }
-
-  const startDate = new Date(leave.start_date);
-  if (Number.isNaN(startDate.getTime()) || startDate.getFullYear() !== year) {
-    return 0;
-  }
-
-  return Number(leave.total_days || 0);
-};
+const getYearlyLeaveDays = (leave, year) =>
+  getLeaveDayEntries(leave).reduce(
+    (sum, day) => (day.key.startsWith(`${year}-`) ? sum + day.count : sum),
+    0
+  );
 
 const getLeaveCycleInfo = (year, cycle) => {
   const isFirstCycle = cycle === "first";
@@ -294,23 +272,31 @@ const getAllEmployees = catchAsync(async (req, res, next) => {
     });
     prefix = prefix?.name ?? "EMP";
     employees[key].employee_no = `${prefix}-${employees[key].id}`;
-    const yearlyTotal = (employees[key].employee_leaves || []).reduce(
-      (sum, leave) => sum + Number(leave.leave_count || 0),
-      0
-    );
     const yearlyUsed = roundLeave(yearlyUsedByEmployee[employees[key].id] || 0);
-    employees[key].dataValues.yearly_leave_summary = {
-      year: currentYear,
-      total: roundLeave(yearlyTotal),
-      used: yearlyUsed,
-      remaining: roundLeave(Math.max(0, yearlyTotal - yearlyUsed)),
-    };
     const aggregateStats = buildAggregateLeaveStats({
       employee_id: employees[key].id,
       employeeLeaves: employees[key].employee_leaves || [],
       leaveRequests: approvedYearlyLeaves,
       year: currentYear,
+      joiningDate: employees[key].date_of_joining,
     });
+    // Remaining follows the policy: only the running cycle's balance counts
+    // (unused leave resets at the end of June and December).
+    employees[key].dataValues.yearly_leave_summary = {
+      year: currentYear,
+      total: aggregateStats.yearly.total,
+      used: yearlyUsed,
+      remaining: aggregateStats.yearly.remaining,
+    };
+    applyTypeBalances(
+      employees[key].employee_leaves,
+      buildTypeBalances({
+        employeeLeaves: employees[key].employee_leaves || [],
+        leaveRequests: approvedYearlyLeaves,
+        employee_id: employees[key].id,
+        joiningDate: employees[key].date_of_joining,
+      })
+    );
     employees[key].dataValues.cycle_leave_summary = {
       year: aggregateStats.year,
       cycle: aggregateStats.cycle,
@@ -919,13 +905,28 @@ const getLeaveById = catchAsync(async (req, res, next) => {
     currentYear
   );
   const monthlyByType = monthlyByEmployeeAndType[Number(id)] || {};
+  const employeeRecord = await employeeRepos.findOne({
+    where: { id, company_id },
+    attributes: ["date_of_joining"],
+  });
+  const joiningDate = employeeRecord?.date_of_joining;
 
   const aggregateStats = buildAggregateLeaveStats({
     employee_id: id,
     employeeLeaves: employeeLeave,
     leaveRequests: approvedYearlyLeaves,
     year: currentYear,
+    joiningDate,
   });
+  applyTypeBalances(
+    employeeLeave,
+    buildTypeBalances({
+      employeeLeaves: employeeLeave,
+      leaveRequests: approvedYearlyLeaves,
+      employee_id: id,
+      joiningDate,
+    })
+  );
 
   employeeLeave.forEach((leave) => {
     const leaveId = Number(leave.leave_id);
@@ -1005,6 +1006,7 @@ const getLeaveById = catchAsync(async (req, res, next) => {
     used: aggregateStats.firstCycle.used,
     remaining: aggregateStats.firstCycle.remaining,
     deduction: aggregateStats.firstCycle.deduction,
+    deduction_months: aggregateStats.firstCycle.deduction_months,
   };
   const second_cycle_leave_summary = {
     year: aggregateStats.year,
@@ -1016,7 +1018,14 @@ const getLeaveById = catchAsync(async (req, res, next) => {
     used: aggregateStats.secondCycle.used,
     remaining: aggregateStats.secondCycle.remaining,
     deduction: aggregateStats.secondCycle.deduction,
+    deduction_months: aggregateStats.secondCycle.deduction_months,
   };
+  const floating_leave_summary = await getFloatingLeaveSummary({
+    leaveRequestRepos,
+    company_id,
+    employee_id: id,
+    year: currentYear,
+  });
 
   res.status(STATUS_CODE.OK).json({
     success: true,
@@ -1026,6 +1035,7 @@ const getLeaveById = catchAsync(async (req, res, next) => {
     cycle_leave_summary,
     first_cycle_leave_summary,
     second_cycle_leave_summary,
+    floating_leave_summary,
   });
 });
 
@@ -1063,12 +1073,18 @@ const updateEmployeeLeaveById = catchAsync(async (req, res, next) => {
 
     if (getEmpLeave) {
       // update new count
-      const new_update_leave =
-        parseInt(getEmpLeave?.leave_remaing || 0) +
-        parseInt(leave_balance_to_add);
-      const new_update_leave_sub =
-        parseInt(getEmpLeave?.leave_used || 0) +
-        parseInt(leave_balance_to_subtract);
+      // Number(), not parseInt(): half days (0.5) must not be truncated.
+      const new_update_leave = roundLeave(
+        Number(getEmpLeave?.leave_remaing || 0) + Number(leave_balance_to_add || 0)
+      );
+      const new_update_leave_sub = roundLeave(
+        Number(getEmpLeave?.leave_used || 0) + Number(leave_balance_to_subtract || 0)
+      );
+      if (Number.isNaN(new_update_leave) || Number.isNaN(new_update_leave_sub)) {
+        return next(
+          new AppError("Leave adjustment must be a number", STATUS_CODE.BAD_REQUEST)
+        );
+      }
 
       if (new_update_leave < 0 || new_update_leave_sub < 0) {
         return next(

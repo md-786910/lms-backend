@@ -20,11 +20,51 @@ const db = require("../models");
 const {
   MONTH_NAMES,
   buildLeaveMonthlySummaryRecords,
+  getDateRangeOverlapWhere,
+  getLeaveDayEntries,
+  getLeaveRequestYears,
   getYearRangeWhere,
   recomputeEmployeeLeaveBalance,
   recomputeEmployeeYearlyLeaveSummaryRecords,
+  roundLeave,
   syncLeaveMonthlySummaryRecords,
+  toDateKey,
 } = require("../utils/leaveCarryForward");
+const {
+  assertNoOverlappingLeave,
+  validateLeaveDays,
+} = require("../utils/leaveValidation");
+
+// Refresh stored balances and the monthly summary table after a policy leave
+// is approved, for every calendar year the leave touches.
+const refreshPolicyLeaveRecords = async ({
+  company_id,
+  employee_id,
+  leaveRequest,
+  joiningDate,
+  transaction,
+}) => {
+  await recomputeEmployeeLeaveBalance({
+    company_id,
+    employee_id,
+    employeLeaveRepos,
+    leaveRequestRepos,
+    joiningDate,
+    transaction,
+  });
+  for (const year of getLeaveRequestYears(leaveRequest)) {
+    await recomputeEmployeeYearlyLeaveSummaryRecords({
+      company_id,
+      employee_id,
+      year,
+      employeeRepos,
+      employeLeaveRepos,
+      leaveRequestRepos,
+      employeeLeaveMonthlySummaryRepos,
+      transaction,
+    });
+  }
+};
 const {
   FLOATING_LEAVE_LABEL,
   FLOATING_LEAVE_TYPE,
@@ -56,7 +96,10 @@ const getAllEmployeLeavs = catchAsync(async (req, res, next) => {
   let where = {
     company_id,
   };
-  if (parseInt(leave_type_id) && parseInt(leave_type_id) !== 0) {
+  if (leave_type_id === FLOATING_LEAVE_TYPE) {
+    // Floating leave has no Settings leave type; filter on the request type.
+    where.request_type = FLOATING_LEAVE_TYPE;
+  } else if (parseInt(leave_type_id) && parseInt(leave_type_id) !== 0) {
     where.leave_type_id = parseInt(leave_type_id);
   }
   if (status && status !== "all") {
@@ -229,6 +272,22 @@ const employeLeaveApprove = catchAsync(async (req, res, next) => {
     }
   }
 
+  // Two pending requests can cover the same day; never approve the second one.
+  await assertNoOverlappingLeave({
+    leaveRequestRepos,
+    company_id,
+    employee_id,
+    leave,
+    statuses: ["approved"],
+    excludeId: leave.id,
+    message: "This employee already has an approved leave for the selected date.",
+  });
+
+  const employeeForPolicy = await employeeRepos.findOne({
+    attributes: ["date_of_joining"],
+    where: { company_id, id: employee_id },
+  });
+
   const transaction = await db.sequelize.transaction();
   try {
     leave.status = "approved";
@@ -241,23 +300,11 @@ const employeLeaveApprove = catchAsync(async (req, res, next) => {
         transaction,
       });
     } else if (leave.request_type !== FLOATING_LEAVE_TYPE) {
-      await recomputeEmployeeLeaveBalance({
+      await refreshPolicyLeaveRecords({
         company_id,
         employee_id,
-        leave_id: leave.leave_type_id,
-        employeLeaveRepos,
-        leaveRequestRepos,
-        transaction,
-      });
-      await recomputeEmployeeYearlyLeaveSummaryRecords({
-        company_id,
-        employee_id,
-        leave_id: leave.leave_type_id,
-        year: new Date(leave.start_date).getFullYear(),
-        employeeRepos,
-        employeLeaveRepos,
-        leaveRequestRepos,
-        employeeLeaveMonthlySummaryRepos,
+        leaveRequest: leave,
+        joiningDate: employeeForPolicy?.date_of_joining,
         transaction,
       });
     }
@@ -323,27 +370,29 @@ const getLeaveDashboard = catchAsync(async (req, res, next) => {
   // 2. Fetch approved requests
   const approvedRequests = await leaveRequestRepos.findAll({
     where: { company_id, status: "approved", request_type: POLICY_LEAVE_TYPE },
-    attributes: ["total_days", "start_date", "end_date"],
+    attributes: ["total_days", "start_date", "end_date", "leave_on"],
   });
   const approvedCount = approvedRequests.length;
-  // 3. Calculate total leave days from approved
-  const totalLeaveDays = approvedRequests.reduce(
-    (sum, r) => sum + (parseInt(r.total_days) || 0),
-    0
+  // 3. Calculate total leave days from approved (half days included)
+  const totalLeaveDays = roundLeave(
+    approvedRequests.reduce((sum, r) => sum + (Number(r.total_days) || 0), 0)
   );
 
-  // 4. Calculate leave days for this month only
-  const thisMonthLeaveDays = approvedRequests.reduce((sum, r) => {
-    const start = new Date(r.start_date);
-    const end = new Date(r.end_date);
-
-    // If the leave overlaps with the current month
-    if (start <= endOfMonth && end >= startOfMonth) {
-      sum += parseInt(r.total_days) || 0;
-    }
-
-    return sum;
-  }, 0);
+  // 4. Leave days that fall inside this month only
+  const monthFromKey = toDateKey(startOfMonth);
+  const monthToKey = toDateKey(endOfMonth);
+  const thisMonthLeaveDays = roundLeave(
+    approvedRequests.reduce(
+      (sum, r) =>
+        sum +
+        getLeaveDayEntries(r).reduce(
+          (days, day) =>
+            day.key >= monthFromKey && day.key <= monthToKey ? days + day.count : days,
+          0
+        ),
+      0
+    )
+  );
 
   res.status(200).json({
     status: true,
@@ -381,7 +430,7 @@ const adminCreateLeaveRequest = catchAsync(async (req, res, next) => {
   // Validate employee exists in the company
   const employee = await employeeRepos.findOne({
     where: { id: employee_id, company_id },
-    attributes: ["id", "first_name"],
+    attributes: ["id", "first_name", "date_of_joining"],
   });
 
   if (!employee) {
@@ -427,27 +476,25 @@ const adminCreateLeaveRequest = catchAsync(async (req, res, next) => {
     );
   }
 
-  // Step 3: Check if leave already applied on same dates
-  const leaveAppliedAlready = await leaveRequestRepos.findOne({
-    where: {
-      company_id,
-      employee_id,
-      ...(isFloatingLeave || isExtraWorkLeave ? {} : { leave_type_id }),
-      [Op.or]: [
-        { start_date: { [Op.between]: [start, end] } },
-        { end_date: { [Op.between]: [start, end] } },
-      ],
-    },
-  });
-
-  if (leaveAppliedAlready) {
-    return next(
-      new AppError(
-        "This employee already has an approved leave for the selected date.",
-        STATUS_CODE.BAD_REQUEST
-      )
-    );
+  // Step 3a: Validate the day-by-day breakdown (working days, full/half days, total)
+  if (!isFloatingLeave) {
+    const { total } = validateLeaveDays({
+      leave_on: effectiveLeaveOn,
+      start_date: effectiveStartDate,
+      end_date: effectiveEndDate,
+      total_days: effectiveTotalDays,
+    });
+    effectiveTotalDays = total;
   }
+
+  // Step 3b: Check if leave already applied on same dates (any type, pending or approved)
+  await assertNoOverlappingLeave({
+    leaveRequestRepos,
+    company_id,
+    employee_id,
+    leave: { leave_on: effectiveLeaveOn, start_date: effectiveStartDate, total_days: effectiveTotalDays },
+    message: "This employee already has an approved leave for the selected date.",
+  });
 
   // Step 4: Validate leave type exists
   if (isExtraWorkLeave) {
@@ -551,23 +598,11 @@ const adminCreateLeaveRequest = catchAsync(async (req, res, next) => {
         leave_type: EXTRA_WORK_LEAVE_LABEL,
       });
     } else if (status === "approved" && !isFloatingLeave) {
-      await recomputeEmployeeLeaveBalance({
+      await refreshPolicyLeaveRecords({
         company_id,
         employee_id,
-        leave_id: leave_type_id,
-        employeLeaveRepos,
-        leaveRequestRepos,
-        transaction,
-      });
-      await recomputeEmployeeYearlyLeaveSummaryRecords({
-        company_id,
-        employee_id,
-        leave_id: leave_type_id,
-        year: new Date(effectiveStartDate).getFullYear(),
-        employeeRepos,
-        employeLeaveRepos,
-        leaveRequestRepos,
-        employeeLeaveMonthlySummaryRepos,
+        leaveRequest,
+        joiningDate: employee.date_of_joining,
         transaction,
       });
 
@@ -661,7 +696,7 @@ const getYearlyLeaveSummary = catchAsync(async (req, res, next) => {
 
   const employees = await employeeRepos.findAll({
     where: employeeWhere,
-    attributes: ["id", "first_name", "last_name", "department_id"],
+    attributes: ["id", "first_name", "last_name", "department_id", "date_of_joining"],
     order: [["first_name", "ASC"]],
   });
 
@@ -708,22 +743,14 @@ const getYearlyLeaveSummary = catchAsync(async (req, res, next) => {
     const monthStart = new Date(parsedYear, monthIndex, 1);
     const monthEnd = new Date(parsedYear, monthIndex + 1, 0, 23, 59, 59, 999);
 
-    const detailedLeaves = await leaveRequestRepos.findAll({
+    const monthPrefix = `${parsedYear}-${String(monthIndex + 1).padStart(2, "0")}-`;
+    const detailedLeavesInWindow = await leaveRequestRepos.findAll({
       where: {
         company_id,
         status: "approved",
         request_type: POLICY_LEAVE_TYPE,
         ...(parsedEmployeeId && { employee_id: parsedEmployeeId }),
-        [Op.or]: [
-          { start_date: { [Op.between]: [monthStart, monthEnd] } },
-          { end_date: { [Op.between]: [monthStart, monthEnd] } },
-          {
-            [Op.and]: [
-              { start_date: { [Op.lte]: monthStart } },
-              { end_date: { [Op.gte]: monthEnd } },
-            ],
-          },
-        ],
+        ...getDateRangeOverlapWhere(monthStart, monthEnd),
       },
       include: [
         {
@@ -734,6 +761,10 @@ const getYearlyLeaveSummary = catchAsync(async (req, res, next) => {
       ],
       order: [["start_date", "ASC"]],
     });
+    // Keep only requests with at least one leave day in the selected month.
+    const detailedLeaves = detailedLeavesInWindow.filter((leave) =>
+      getLeaveDayEntries(leave).some((day) => day.key.startsWith(monthPrefix))
+    );
 
     return res.status(200).json({
       status: true,

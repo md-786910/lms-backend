@@ -13,6 +13,7 @@ const timezone = require("dayjs/plugin/timezone");
 const { getMonthRange } = require("../../config/appConfig");
 const {
   buildAggregateLeaveStats,
+  getLeaveDayEntries,
   getYearRangeWhere,
 } = require("../../utils/leaveCarryForward");
 dayjs.extend(utc);
@@ -26,9 +27,10 @@ const dashboard = catchAsync(async (req, res, next) => {
   const leave = await employeLeaveRepos.findAll({
     where: { employee_id: id, company_id },
   });
-  const leave_balance = leave?.reduce((sum, leave) => {
-    return sum + leave?.leave_remaing;
-  }, 0);
+  const employee = await employeeRepos.findOne({
+    where: { id, company_id },
+    attributes: ["first_name", "last_name", "email", "date_of_joining"],
+  });
 
   // salary
   const salary = await employeeSalaryRepos.findOne({
@@ -81,6 +83,11 @@ const dashboard = catchAsync(async (req, res, next) => {
     distinct: true,
     col: "employee_id",
   });
+  // Only people with an actual leave day today (not every day between start and end).
+  const todayKey = dayjs().tz("Asia/Kolkata").format("YYYY-MM-DD");
+  employeesOnLeaveToday = employeesOnLeaveToday.filter((leave) =>
+    getLeaveDayEntries(leave).some((day) => day.key === todayKey)
+  );
 
   for (const key in employeesOnLeaveToday) {
     const empLeave = await employeLeaveRepos.findOne({
@@ -107,11 +114,6 @@ const dashboard = catchAsync(async (req, res, next) => {
   // Total leave and deduction for the current and previous month.
   // Calculate these from the yearly policy data so the dashboard uses the
   // same carry-forward/deduction rules as the leave summaries.
-  const employee = await employeeRepos.findOne({
-    where: { id, company_id },
-    attributes: ["first_name", "last_name", "email"],
-  });
-
   const getMonthlyLeaveSnapshot = async (range) => {
     const approvedRequests = await leaveRequestRepos.findAll({
       where: {
@@ -127,6 +129,7 @@ const dashboard = catchAsync(async (req, res, next) => {
       employeeLeaves: leave,
       leaveRequests: approvedRequests,
       year: range.year,
+      joiningDate: employee?.date_of_joining,
     });
     const month = stats.monthResults[range.monthIndex];
 
@@ -144,6 +147,26 @@ const dashboard = catchAsync(async (req, res, next) => {
       },
     ];
   };
+
+  // Leave balance = leave available right now under the policy (carry-forward
+  // within the running cycle; resets at the end of June and December).
+  const currentYear = getMonthRange("current").year;
+  const currentYearApproved = await leaveRequestRepos.findAll({
+    where: {
+      company_id,
+      employee_id: id,
+      status: "approved",
+      request_type: "policy",
+      ...getYearRangeWhere(currentYear),
+    },
+  });
+  const leave_balance = buildAggregateLeaveStats({
+    employee_id: id,
+    employeeLeaves: leave,
+    leaveRequests: currentYearApproved,
+    year: currentYear,
+    joiningDate: employee?.date_of_joining,
+  }).currentCycle.remaining;
 
   const previous_month_leaves = await getMonthlyLeaveSnapshot(
     getMonthRange("previous")

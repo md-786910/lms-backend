@@ -8,6 +8,7 @@ const FLOATING_LEAVE_LABEL = "Floating Leave";
 const FLOATING_LEAVE_LIMIT = 2;
 
 const holidayData = require("../data/holiday.json");
+const { getDateRangeOverlapWhere, toDateKey } = require("./leaveCarryForward");
 
 const formatDateOnly = (date) => {
   const parsed = new Date(date);
@@ -37,11 +38,6 @@ const getRestrictedHoliday = (festivalDate, festivalName) => {
   return null;
 };
 
-const getCalendarYearRange = (year) => ({
-  start: `${year}-01-01`,
-  end: `${year}-12-31`,
-});
-
 const attachFloatingLeaveType = (leave) => {
   if (leave?.request_type === FLOATING_LEAVE_TYPE) {
     leave.dataValues.leave_type = {
@@ -50,6 +46,43 @@ const attachFloatingLeaveType = (leave) => {
       leave_type: FLOATING_LEAVE_LABEL,
     };
   }
+};
+
+/**
+ * Floating leave (restricted holidays) for one calendar year. Kept separate
+ * from policy leave: it never changes the policy entitlement or balance.
+ * Years are matched on the India-time date, so a holiday on 1 January counts
+ * in its own year.
+ */
+const getFloatingLeaveSummary = async ({ leaveRequestRepos, company_id, employee_id, year, transaction }) => {
+  const reportYear = Number(year) || new Date().getFullYear();
+  const requests = await leaveRequestRepos.findAll({
+    where: {
+      company_id,
+      employee_id,
+      request_type: FLOATING_LEAVE_TYPE,
+      status: { [Op.in]: ["pending", "approved"] },
+      ...getDateRangeOverlapWhere(
+        new Date(`${reportYear}-01-01T00:00:00.000Z`),
+        new Date(`${reportYear}-12-31T23:59:59.999Z`)
+      ),
+    },
+    attributes: ["id", "status", "festival_date", "start_date"],
+    transaction,
+  });
+  const inYear = requests.filter((request) =>
+    (toDateKey(request.festival_date || request.start_date) || "").startsWith(`${reportYear}-`)
+  );
+  const used = inYear.filter((request) => request.status === "approved").length;
+  const pending = inYear.length - used;
+  return {
+    year: reportYear,
+    leave_type: FLOATING_LEAVE_LABEL,
+    total: FLOATING_LEAVE_LIMIT,
+    used,
+    pending,
+    remaining: Math.max(0, FLOATING_LEAVE_LIMIT - used - pending),
+  };
 };
 
 const validateFloatingLeaveRequest = async ({
@@ -72,19 +105,14 @@ const validateFloatingLeaveRequest = async ({
     throw new AppError("Justification is required", STATUS_CODE.BAD_REQUEST);
   }
 
-  const year = new Date(holiday.date).getFullYear();
-  const { start, end } = getCalendarYearRange(year);
-  const usedCount = await leaveRequestRepos.count({
-    where: {
-      company_id,
-      employee_id,
-      request_type: FLOATING_LEAVE_TYPE,
-      status: { [Op.in]: ["pending", "approved"] },
-      festival_date: { [Op.between]: [start, end] },
-    },
+  const { remaining } = await getFloatingLeaveSummary({
+    leaveRequestRepos,
+    company_id,
+    employee_id,
+    year: Number(String(holiday.date).slice(0, 4)),
   });
 
-  if (usedCount >= FLOATING_LEAVE_LIMIT) {
+  if (remaining <= 0) {
     throw new AppError(
       "Floating Leave limit reached for this year",
       STATUS_CODE.BAD_REQUEST
@@ -96,9 +124,11 @@ const validateFloatingLeaveRequest = async ({
 
 module.exports = {
   FLOATING_LEAVE_LABEL,
+  FLOATING_LEAVE_LIMIT,
   FLOATING_LEAVE_TYPE,
   POLICY_LEAVE_TYPE,
   attachFloatingLeaveType,
   formatDateOnly,
+  getFloatingLeaveSummary,
   validateFloatingLeaveRequest,
 };

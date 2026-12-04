@@ -14,17 +14,27 @@ const {
 const AppError = require("../../utils/appError");
 const catchAsync = require("../../utils/catchAsync");
 const {
+  applyTypeBalances,
   buildAggregateLeaveStats,
   buildMonthlyLeaveMap,
+  buildTypeBalances,
+  getDateRangeOverlapWhere,
+  getLeaveDayEntries,
   getYearRangeWhere,
   roundLeave,
+  toDateKey,
 } = require("../../utils/leaveCarryForward");
+const {
+  assertNoOverlappingLeave,
+  validateLeaveDays,
+} = require("../../utils/leaveValidation");
 const {
   FLOATING_LEAVE_LABEL,
   FLOATING_LEAVE_TYPE,
   POLICY_LEAVE_TYPE,
   attachFloatingLeaveType,
   formatDateOnly,
+  getFloatingLeaveSummary,
   validateFloatingLeaveRequest,
 } = require("../../utils/floatingLeave");
 const {
@@ -38,20 +48,6 @@ const {
 const getPolicyRequestTypeWhere = () => ({
   request_type: POLICY_LEAVE_TYPE,
 });
-
-const parseLeaveOn = (leaveOn) => {
-  if (Array.isArray(leaveOn)) return leaveOn;
-  if (!leaveOn) return [];
-  if (typeof leaveOn === "string") {
-    try {
-      const parsed = JSON.parse(leaveOn);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch (error) {
-      return [];
-    }
-  }
-  return [];
-};
 
 const getCurrentCycleInfo = (date = new Date()) => {
   const year = date.getFullYear();
@@ -73,31 +69,12 @@ const getCurrentCycleInfo = (date = new Date()) => {
 };
 
 const getLeaveDaysInsideRange = (leave, range) => {
-  const leaveOn = parseLeaveOn(leave.leave_on);
-  if (leaveOn.length > 0) {
-    return leaveOn.reduce((sum, day) => {
-      const dayDate = new Date(day.date);
-      if (
-        Number.isNaN(dayDate.getTime()) ||
-        dayDate < range.startDate ||
-        dayDate > range.endDate
-      ) {
-        return sum;
-      }
-      return sum + Number(day.count ?? (day.day === "full" ? 1 : 0.5));
-    }, 0);
-  }
-
-  const startDate = new Date(leave.start_date);
-  if (
-    Number.isNaN(startDate.getTime()) ||
-    startDate < range.startDate ||
-    startDate > range.endDate
-  ) {
-    return 0;
-  }
-
-  return Number(leave.total_days || 0);
+  const fromKey = toDateKey(range.startDate);
+  const toKey = toDateKey(range.endDate);
+  return getLeaveDayEntries(leave).reduce(
+    (sum, day) => (day.key >= fromKey && day.key <= toKey ? sum + day.count : sum),
+    0
+  );
 };
 
 const getAllLeave = catchAsync(async (req, res, next) => {
@@ -106,6 +83,11 @@ const getAllLeave = catchAsync(async (req, res, next) => {
   const leaves = await employeLeaveRepos.findAll({
     where: { employee_id: id, company_id },
   });
+  const employeeRecord = await employeeRepos.findOne({
+    where: { id, company_id },
+    attributes: ["date_of_joining"],
+  });
+  const joiningDate = employeeRecord?.date_of_joining;
 
   const approvedYearlyRequests = await leaveRequestRepos.findAll({
     where: {
@@ -128,7 +110,19 @@ const getAllLeave = catchAsync(async (req, res, next) => {
     employeeLeaves: leaves,
     leaveRequests: approvedYearlyRequests,
     year: cycleInfo.year,
+    joiningDate,
   });
+  // Stored per-type balances are only refreshed on approval; recompute them
+  // for today so they never show a previous cycle's numbers.
+  applyTypeBalances(
+    leaves,
+    buildTypeBalances({
+      employeeLeaves: leaves,
+      leaveRequests: approvedYearlyRequests,
+      employee_id: id,
+      joiningDate,
+    })
+  );
 
   const cycleLeaves = leaves.map((leave) => {
     const monthlyAvailed =
@@ -157,16 +151,7 @@ const getAllLeave = catchAsync(async (req, res, next) => {
       employee_id: id,
       status: "pending",
       ...getPolicyRequestTypeWhere(),
-      [db.Sequelize.Op.or]: [
-        { start_date: { [db.Sequelize.Op.between]: [cycleInfo.startDate, cycleInfo.endDate] } },
-        { end_date: { [db.Sequelize.Op.between]: [cycleInfo.startDate, cycleInfo.endDate] } },
-        {
-          [db.Sequelize.Op.and]: [
-            { start_date: { [db.Sequelize.Op.lte]: cycleInfo.startDate } },
-            { end_date: { [db.Sequelize.Op.gte]: cycleInfo.endDate } },
-          ],
-        },
-      ],
+      ...getDateRangeOverlapWhere(cycleInfo.startDate, cycleInfo.endDate),
     },
   });
 
@@ -207,6 +192,12 @@ const getAllLeave = catchAsync(async (req, res, next) => {
 
   const firstCycleExtraWork = await getCycleExtraWork(firstCycleStart, firstCycleEnd);
   const secondCycleExtraWork = await getCycleExtraWork(secondCycleStart, secondCycleEnd);
+  const floatingLeaveSummary = await getFloatingLeaveSummary({
+    leaveRequestRepos,
+    company_id,
+    employee_id: id,
+    year: cycleInfo.year,
+  });
 
   res.status(200).json({
     status: true,
@@ -237,6 +228,7 @@ const getAllLeave = catchAsync(async (req, res, next) => {
         used: aggregateStats.firstCycle.used,
         remaining: aggregateStats.firstCycle.remaining,
         deduction: aggregateStats.firstCycle.deduction,
+        deduction_months: aggregateStats.firstCycle.deduction_months,
         extra_work: firstCycleExtraWork,
       },
       second_cycle_leave_summary: {
@@ -249,6 +241,7 @@ const getAllLeave = catchAsync(async (req, res, next) => {
         used: aggregateStats.secondCycle.used,
         remaining: aggregateStats.secondCycle.remaining,
         deduction: aggregateStats.secondCycle.deduction,
+        deduction_months: aggregateStats.secondCycle.deduction_months,
         extra_work: secondCycleExtraWork,
       },
       leaves: cycleLeaves,
@@ -256,6 +249,7 @@ const getAllLeave = catchAsync(async (req, res, next) => {
       total_pending: roundLeave(total_pending),
       total_remaining: aggregateStats.currentCycle.remaining,
       extra_work_leave_balance: extraWorkLeaveBalance,
+      floating_leave_summary: floatingLeaveSummary,
     },
   });
 });
@@ -382,29 +376,27 @@ const createLeaveRequest = catchAsync(async (req, res, next) => {
     );
   }
 
-  // cant apply leave on same date if already applied check from db
-
-  const leaveAppliedAlready = await leaveRequestRepos.findOne({
-    where: {
-      company_id,
-      employee_id,
-      status: "approved",
-      ...(isFloatingLeave || isExtraWorkLeave ? {} : { leave_type_id }),
-      [db.Sequelize.Op.or]: [
-        { start_date: { [db.Sequelize.Op.between]: [start, end] } },
-        { end_date: { [db.Sequelize.Op.between]: [start, end] } },
-      ],
-    },
-  });
-
-  if (leaveAppliedAlready) {
-    return next(
-      new AppError(
-        "You have already applied leave on this date",
-        STATUS_CODE.BAD_REQUEST
-      )
-    );
+  // Validate the day-by-day breakdown on the server: working days only
+  // (no weekends / fixed public holidays), full or half days, and a total
+  // that matches. The validated total is what gets stored.
+  if (!isFloatingLeave) {
+    const { total } = validateLeaveDays({
+      leave_on: effectiveLeaveOn,
+      start_date: effectiveStartDate,
+      end_date: effectiveEndDate,
+      total_days: effectiveTotalDays,
+    });
+    effectiveTotalDays = total;
   }
+
+  // cant apply leave on same date if already applied (any leave type, pending or approved)
+  await assertNoOverlappingLeave({
+    leaveRequestRepos,
+    company_id,
+    employee_id,
+    leave: { leave_on: effectiveLeaveOn, start_date: effectiveStartDate, total_days: effectiveTotalDays },
+    message: "You have already applied leave on this date",
+  });
 
   // Step 3: Calculate actual date difference (inclusive)
   const msPerDay = 1000 * 60 * 60 * 24;
