@@ -80,9 +80,14 @@ const {
 } = require("sequelize");
 const { STATUS_CODE } = require("../constants/statusCode");
 
-const isDev = process.env.NODE_ENV !== "production";
+// Stack traces reveal file paths and internals, so they are only sent to the
+// client when explicitly enabled (EXPOSE_ERROR_STACK=true); always logged.
+const isDev = process.env.EXPOSE_ERROR_STACK === "true";
 
 module.exports.globalErrorHandler = (err, req, res, next) => {
+  if (!err.statusCode || err.statusCode >= 500) {
+    console.error(`[${req.method} ${req.originalUrl}]`, err);
+  }
   let statusCode = err.statusCode || 500;
   let message = err.message || "Internal Server Error";
 

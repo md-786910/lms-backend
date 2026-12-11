@@ -9,6 +9,7 @@ const { globalErrorHandler } = require("./middleware/globalErrorHandler");
 const {
   authenticateAdmin,
   authenticateEmployee,
+  authenticateAnyUser,
 } = require("./helpers/authenticate");
 const {
   userRoute,
@@ -27,7 +28,6 @@ const dashboardRoute = require("./routes/dashboardRoute.route");
 const employeeDashboardRouter = require("./routes/employee/dashboard.route");
 const profileRouter = require("./routes/employee/profile.route");
 const notificationRouter = require("./routes/notification.route");
-const Pdf = require("./config/Pdf");
 const salaryRouter = require("./routes/employee/salary.route");
 const employeeFileRouter = require("./routes/employee/file.route");
 const proofOfWorkEmployeeRouter = require("./routes/employee/proofOfWork.route");
@@ -41,8 +41,9 @@ const router = express.Router();
 const employeeRouter = express.Router();
 
 // add cors
+const { corsOrigin } = require("./config/corsOrigins");
 const corsOptions = {
-  origin: true,
+  origin: corsOrigin,
   methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization"],
   credentials: true,
@@ -70,18 +71,22 @@ app.set("trust proxy", true);
 // static files
 app.use(express.static("public"));
 
-// Initialize monitor instance
-const monitor = statusMonitor({
-  title: "API service monitor",
-  path: "/monitor",
-  spans: [
-    { interval: 1, retention: 60 },
-    { interval: 5, retention: 60 },
-    { interval: 15, retention: 60 },
-  ],
-  ignoreStartsWith: "/admin",
-});
-app.use(monitor);
+// Status monitor exposes server internals and has no auth of its own:
+// only enabled when ENABLE_STATUS_MONITOR=true (e.g. local debugging)
+const monitorEnabled = process.env.ENABLE_STATUS_MONITOR === "true";
+const monitor = monitorEnabled
+  ? statusMonitor({
+      title: "API service monitor",
+      path: "/monitor",
+      spans: [
+        { interval: 1, retention: 60 },
+        { interval: 5, retention: 60 },
+        { interval: 15, retention: 60 },
+      ],
+      ignoreStartsWith: "/admin",
+    })
+  : null;
+if (monitor) app.use(monitor);
 
 app.use((req, res, next) => {
   console.log(`[${new Date().toLocaleString()}] ${req.method} ${req.url}`);
@@ -89,7 +94,7 @@ app.use((req, res, next) => {
 });
 
 // Routes
-app.get("/monitor", monitor.pageRoute);
+if (monitor) app.get("/monitor", monitor.pageRoute);
 app.get("/api/v1/country", async (req, res) => {
   const countries = await countryRepos.findAll({});
   res.status(STATUS_CODE.OK).json({
@@ -103,24 +108,9 @@ app.get("/", (req, res) => {
   res.status(STATUS_CODE.OK).send("Welcome to the LMS App API");
 });
 
-// pdf
-app.get("/pdf", async (req, res) => {
-  try {
-    const month = 10;
-    const emp_id = 12;
-    const pdfPath = `${month}.pdf`;
-    const pd = await Pdf.create("pdf.ejs", {}, `document/${emp_id}/`, pdfPath);
-    res.send(pd);
-  } catch (error) {
-    res.json(error);
-  }
-  // exec(`weasyprint input.html output.pdf`, (err) => {
-  //   if (err) return res.status(500).send("Error generating PDF");
-  //   res.sendFile(__dirname + "/output.pdf");
-  // });
-});
 
-app.use("/api/v1/file", fileRoute);
+// file upload is used by both admin and employee portals: any live session
+app.use("/api/v1/file", authenticateAnyUser, fileRoute);
 
 // admin routes (admin)
 router.use(authenticateAdmin);

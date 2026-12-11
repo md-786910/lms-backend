@@ -8,6 +8,7 @@ const {
 } = require("../repository/base");
 const AppError = require("../utils/appError");
 const { verifyToken } = require("./jwt");
+const { isLightAdminAllowed } = require("./lightAdminPolicy");
 
 // create a middleware to authenticate user and also whitelist routes like
 module.exports.authenticateEmployee = async (req, res, next) => {
@@ -30,7 +31,21 @@ module.exports.authenticateEmployee = async (req, res, next) => {
           data: null,
         });
       const token = req.header("authorization").split("Bearer ");
-      req.user = verifyToken(token[1]).sub;
+      const decoded = verifyToken(token[1]).sub;
+
+      // token must belong to a live (not logged-out) session of this employee
+      const session = await userSessionRepos.findOne({
+        where: { token: token[1], employee_id: decoded?.id },
+      });
+      if (!session) {
+        return res.status(STATUS_CODE.UNAUTHORIZED).json({
+          status: false,
+          message: "Session not found or expired",
+          data: null,
+        });
+      }
+
+      req.user = decoded;
       const user = await employeeRepos.findOne({
         where: {
           email: req.user?.email,
@@ -70,6 +85,9 @@ module.exports.authenticateAdmin = async (req, res, next) => {
       "/user/forgot-password",
       "/user/reset-password",
       "/user/verify-email",
+      // logout only deletes the session matching the presented token, so it
+      // must work for employees too (the frontend calls it for both roles)
+      "/user/logout",
     ];
     if (whitelist.includes(path)) {
       next();
@@ -117,9 +135,60 @@ module.exports.authenticateAdmin = async (req, res, next) => {
         );
       }
 
+      // light admins only manage employees and leave
+      if (user.role === "light_admin" && !isLightAdminAllowed(req.method, path)) {
+        return next(
+          new AppError(
+            "You do not have permission to perform this action",
+            STATUS_CODE.FORBIDDEN
+          )
+        );
+      }
+
       req.user = user;
       next();
     }
+  } catch (error) {
+    return next(new AppError("token is invalid", STATUS_CODE.UNAUTHORIZED));
+  }
+};
+
+// Accepts a live session of any role (admin, light_admin or employee).
+// Used for endpoints shared by both portals, e.g. file upload.
+module.exports.authenticateAnyUser = async (req, res, next) => {
+  try {
+    const token = (req.header("authorization") || "").split("Bearer ")[1];
+    if (!token) {
+      return next(new AppError("Token not found", STATUS_CODE.UNAUTHORIZED));
+    }
+    const decoded = verifyToken(token).sub;
+    const session = await userSessionRepos.findOne({ where: { token } });
+    if (!session) {
+      return next(
+        new AppError("Session not found or expired", STATUS_CODE.UNAUTHORIZED)
+      );
+    }
+
+    const user =
+      decoded?.role === "employee"
+        ? await employeeRepos.findOne({
+            where: {
+              id: decoded.id,
+              email: decoded.email,
+              company_id: decoded.company_id,
+              role: "employee",
+            },
+          })
+        : await userRepos.findOne({
+            where: { email: decoded?.email, company_id: decoded?.company_id },
+          });
+    if (!user) {
+      return next(
+        new AppError("invalid token or user not found", STATUS_CODE.UNAUTHORIZED)
+      );
+    }
+    req.user = user;
+    next();
   } catch (error) {
     return next(new AppError("token is invalid", STATUS_CODE.UNAUTHORIZED));
   }

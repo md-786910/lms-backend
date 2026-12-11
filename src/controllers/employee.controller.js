@@ -20,7 +20,7 @@ const {
   prefixRepos,
   extraWorkLeaveBalanceRepos,
 } = require("../repository/base");
-const { generateToken } = require("../helpers/jwt");
+const { generateActionToken, TOKEN_PURPOSE } = require("../helpers/jwt");
 const eventEmitter = require("../events/eventEmitter");
 const eventObj = require("../events/events");
 const initEmployeeLeave = require("../repository/initEmployeeLeave");
@@ -125,12 +125,17 @@ const createEmployee = catchAsync(async (req, res, next) => {
   await newEmployee.save();
 
   //@crate token to employe to verifed itself and crate own password
-  const token = await generateToken({
-    id: newEmployee.id,
-    email: newEmployee.email,
-    company_id,
-    role: "employee",
-  });
+  const token = generateActionToken(
+    {
+      id: newEmployee.id,
+      email: newEmployee.email,
+      company_id,
+      role: "employee",
+    },
+    TOKEN_PURPOSE.EMPLOYEE_INVITE,
+    newEmployee.password,
+    "7d"
+  );
 
   // @fire event to employe email
   eventEmitter.emit(eventObj.ADD_NEW_EMPLOYEE, {
@@ -174,18 +179,23 @@ const resendInviteEmployee = catchAsync(async (req, res, next) => {
       new AppError("Company ID is required", STATUS_CODE.BAD_REQUEST)
     );
   }
-  const employee = await employeeRepos.findByPk(id);
+  const employee = await employeeRepos.findOne({ where: { id, company_id } });
   if (!employee) {
     return next(new AppError("Employee not found", STATUS_CODE.BAD_REQUEST));
   }
 
   //@crate token to employe to verifed itself and crate own password
-  const token = await generateToken({
-    id,
-    email: employee.email,
-    company_id,
-    role: "employee",
-  });
+  const token = generateActionToken(
+    {
+      id: employee.id,
+      email: employee.email,
+      company_id,
+      role: "employee",
+    },
+    TOKEN_PURPOSE.EMPLOYEE_INVITE,
+    employee.password,
+    "7d"
+  );
 
   // @fire event to employe email
   eventEmitter.emit(eventObj.ADD_NEW_EMPLOYEE, {

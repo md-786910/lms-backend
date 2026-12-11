@@ -3,8 +3,11 @@ const { ROLE } = require("../constants/user");
 const {
   verifyHashPassword,
   generateToken,
-  verifyToken,
   hashPassword,
+  TOKEN_PURPOSE,
+  generateActionToken,
+  verifyActionToken,
+  isActionTokenCurrent,
 } = require("../helpers/jwt");
 const {
   userRepos,
@@ -15,6 +18,13 @@ const {
 const AppError = require("../utils/appError");
 const catchAsync = require("../utils/catchAsync");
 const sendEmail = require("../utils/sendMail");
+
+// strip credentials from raw rows before they go into a response
+const withoutSecrets = (row) => {
+  if (!row) return row;
+  const { password, password_without_hash, ...rest } = row;
+  return rest;
+};
 
 async function checkIsAdminorEmploye(email) {
   let user = null;
@@ -47,7 +57,6 @@ const loginUser = catchAsync(async (req, res, next) => {
     return next(new AppError("User not found", STATUS_CODE.NOT_FOUND));
   }
   //   verify password
-  console.log({ password, hash: user.password });
   const verifyPasswrd = await verifyHashPassword(password, user.password);
   if (!verifyPasswrd) {
     return next(new AppError("Invalid password", STATUS_CODE.BAD_REQUEST));
@@ -105,7 +114,7 @@ const loginUser = catchAsync(async (req, res, next) => {
     status: true,
     message: "user login successfully",
     data: {
-      user: { ...user, ...company },
+      user: { ...withoutSecrets(user), ...company },
       token,
     },
   });
@@ -128,14 +137,17 @@ const forgotPasswordUser = catchAsync(async (req, res, next) => {
     );
   }
 
-  const token = await generateToken(
+  // purpose-bound, single-use (tied to the current password hash), 30 min
+  const token = generateActionToken(
     {
       id: user.id,
       email: user.email,
       company_id: user.company_id,
       role: user.role,
     },
-    "1h"
+    TOKEN_PURPOSE.PASSWORD_RESET,
+    user.password,
+    "30m"
   );
   /*
   1. generate link with token and send to email
@@ -184,43 +196,36 @@ const forgotPasswordUser = catchAsync(async (req, res, next) => {
   res.status(STATUS_CODE.OK).json({
     status: true,
     message: "Email sent to user email",
-    data: user,
+    data: withoutSecrets(user),
   });
 });
 
 const resetPasswordUser = catchAsync(async (req, res, next) => {
   const { password, token } = req.body;
-  // validate token
-  const { id: user_id, role, company_id } = await verifyToken(token)?.sub;
-  console.log({ user_id, role, company_id, password, token });
-  const hashPass = await hashPassword(password);
-  if (role === ROLE.ADMIN) {
-    await userRepos.update(
-      {
-        password: hashPass,
-      },
-      {
-        where: {
-          id: user_id,
-          company_id,
-        },
-      }
-    );
-  } else if (role === ROLE.EMPLOYEE) {
-    await employeeRepos.update(
-      {
-        password: hashPass,
-      },
-      {
-        where: {
-          id: user_id,
-          company_id,
-        },
-      }
-    );
-  } else {
-    // skipp
+  // throws (-> 401) unless it is a valid password-reset token
+  const decoded = verifyActionToken(token, TOKEN_PURPOSE.PASSWORD_RESET);
+  const { id: user_id, role, company_id } = decoded.sub || {};
+
+  let repo = null;
+  if (role === ROLE.ADMIN || role === ROLE.LIGHT_ADMIN) repo = userRepos;
+  else if (role === ROLE.EMPLOYEE) repo = employeeRepos;
+  if (!repo) {
+    return next(new AppError("Invalid reset link", STATUS_CODE.BAD_REQUEST));
   }
+
+  const account = await repo.findOne({ where: { id: user_id, company_id } });
+  // a changed password hash means this link was already used (or superseded)
+  if (!account || !isActionTokenCurrent(decoded, account.password)) {
+    return next(
+      new AppError(
+        "This reset link is invalid or has already been used",
+        STATUS_CODE.BAD_REQUEST
+      )
+    );
+  }
+
+  account.password = await hashPassword(password);
+  await account.save();
 
   res.status(STATUS_CODE.OK).json({
     status: true,
@@ -230,12 +235,15 @@ const resetPasswordUser = catchAsync(async (req, res, next) => {
 
 const verifyEmployeeCreatePassword = catchAsync(async (req, res, next) => {
   const { password, token } = req.body;
-  const { id: user_id, role } = await verifyToken(token)?.sub;
+  // throws (-> 401) unless it is a valid employee-invite token
+  const decoded = verifyActionToken(token, TOKEN_PURPOSE.EMPLOYEE_INVITE);
+  const { id: user_id, role, company_id } = decoded.sub || {};
   if (role === ROLE.EMPLOYEE) {
     // check userId exist or not
     const employee = await employeeRepos.findOne({
       where: {
         id: user_id,
+        company_id,
       },
     });
     if (!employee) {
@@ -243,6 +251,15 @@ const verifyEmployeeCreatePassword = catchAsync(async (req, res, next) => {
         new AppError(
           "email is not associated with employee",
           STATUS_CODE.NOT_FOUND
+        )
+      );
+    }
+    // single use: once a password is set, older invite links stop working
+    if (!isActionTokenCurrent(decoded, employee.password)) {
+      return next(
+        new AppError(
+          "This invite link is invalid or has already been used",
+          STATUS_CODE.BAD_REQUEST
         )
       );
     }
@@ -299,7 +316,6 @@ const addNewUser = catchAsync(async (req, res, next) => {
   const user = await userRepos.create({
     ...req.body,
     password: hashPass,
-    password_without_hash: password,
     role: ROLE.LIGHT_ADMIN,
     company_id,
   });
@@ -312,7 +328,11 @@ const addNewUser = catchAsync(async (req, res, next) => {
 
 // get all user
 const getAllUser = catchAsync(async (req, res, next) => {
-  const { company_id } = req.user;
+  const { company_id, role } = req.user;
+  // only admins manage users (this router is also mounted for employees)
+  if (role !== ROLE.ADMIN && role !== ROLE.LIGHT_ADMIN) {
+    return next(new AppError("Forbidden", STATUS_CODE.FORBIDDEN));
+  }
   const users = await userRepos.findAll({
     attributes: [
       "id",
@@ -320,9 +340,7 @@ const getAllUser = catchAsync(async (req, res, next) => {
       "first_name",
       "last_name",
       "phone_number",
-      "password",
       "role",
-      "password_without_hash",
     ],
     where: {
       company_id,
@@ -376,11 +394,10 @@ const changePassword = catchAsync(async (req, res, next) => {
 
   const hashPass = await hashPassword(password);
 
-  if (role === ROLE.ADMIN) {
+  if (role === ROLE.ADMIN || role === ROLE.LIGHT_ADMIN) {
     await userRepos.update(
       {
         password: hashPass,
-        password_without_hash: password,
       },
       {
         where: {

@@ -1,21 +1,48 @@
 const { Server } = require("socket.io");
 const redisConfig = require("./redis");
 const redis = redisConfig.redisClient;
+const { verifyToken } = require("../helpers/jwt");
+const { corsOrigin } = require("./corsOrigins");
 let io;
+
+// same id format the frontend has always used (genUserId in SocketContext)
+const socketUserId = (role, id) =>
+  ["employee", "admin", "light_admin"].includes(role) ? `${role}_${id}` : null;
 
 function initSocket(server) {
   io = new Server(server, {
     path: "/realtime",
     cors: {
-      origin: "*", // TODO: restrict in production
+      origin: corsOrigin,
+      credentials: true,
       methods: ["GET", "POST"],
     },
   });
 
+  // Authenticate the handshake: identity comes from a valid, live login
+  // session, never from client-supplied query params.
+  io.use(async (socket, next) => {
+    try {
+      const token = socket.handshake.auth?.token;
+      if (!token) return next(new Error("unauthorized"));
+      const sub = verifyToken(token).sub;
+      // required lazily: repository/base -> ... -> this file is circular
+      const { userSessionRepos } = require("../repository/base");
+      const session = await userSessionRepos.findOne({ where: { token } });
+      const userId = socketUserId(sub?.role, sub?.id);
+      if (!session || !userId) return next(new Error("unauthorized"));
+      socket.data.userId = userId;
+      socket.data.companyId = sub.company_id ?? null;
+      next();
+    } catch (err) {
+      next(new Error("unauthorized"));
+    }
+  });
+
   io.on("connection", async (socket) => {
     const socketId = socket.id;
-    const userId = socket.handshake.query.userId ?? null;
-    const companyId = socket.handshake.query.companyId ?? null;
+    const userId = socket.data.userId;
+    const companyId = socket.data.companyId;
 
     console.log(
       `[Socket Connected] ${socketId} user=${userId} company=${companyId}`

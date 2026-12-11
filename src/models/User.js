@@ -3,6 +3,14 @@ const { Model } = require("sequelize");
 
 module.exports = (sequelize, DataTypes) => {
   class User extends Model {
+    // never serialize credentials into API responses
+    toJSON() {
+      const values = { ...this.get() };
+      delete values.password;
+      delete values.password_without_hash;
+      return values;
+    }
+
     static associate(models) {
       // Each User belongs to one Company
       // User.belongsTo(models.Company, {

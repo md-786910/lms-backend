@@ -21,14 +21,15 @@ const {
 } = require("../controllers/user.controller");
 const { ROLE } = require("../constants/user");
 const { userSessionRepos } = require("../repository/base");
+const { loginLimiter, passwordFlowLimiter } = require("../middleware/rateLimit");
 const router = express.Router();
 
 //@[login]
-router.route("/login").post(joiValidation(login), loginUser);
+router.route("/login").post(loginLimiter, joiValidation(login), loginUser);
 
 router
   .route("/forgot-password")
-  .post(joiValidation(forgotPassword), forgotPasswordUser);
+  .post(passwordFlowLimiter, joiValidation(forgotPassword), forgotPasswordUser);
 
 router.post(
   "/reset-password",
@@ -59,7 +60,13 @@ router.post(
 // user logout
 
 router.post("/logout", async (req, res) => {
-  const token = req.header("authorization").split("Bearer ")[1];
+  const token = (req.header("authorization") || "").split("Bearer ")[1];
+  if (!token) {
+    return res.status(STATUS_CODE.OK).json({
+      success: true,
+      message: "Logout successfully",
+    });
+  }
   const session = await userSessionRepos.findOne({
     where: {
       token,

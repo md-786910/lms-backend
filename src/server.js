@@ -1,6 +1,34 @@
 const dotenv = require("dotenv");
 dotenv.config();
 const path = require("path");
+const fs = require("fs");
+
+// Refuse to start with a missing or placeholder JWT secret: anyone who knows
+// it can forge login and password-reset tokens.
+(function assertJwtSecret() {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) {
+    console.error("FATAL: JWT_SECRET is not set.");
+    process.exit(1);
+  }
+  try {
+    const sample = dotenv.parse(
+      fs.readFileSync(path.join(__dirname, "sample.env"))
+    );
+    if (sample.JWT_SECRET && sample.JWT_SECRET === secret) {
+      console.error(
+        "FATAL: JWT_SECRET is the placeholder from sample.env. Generate one with: openssl rand -hex 48"
+      );
+      process.exit(1);
+    }
+  } catch (_) {
+    // sample.env not present: nothing to compare against
+  }
+  if (secret.length < 32) {
+    console.warn("WARNING: JWT_SECRET is shorter than 32 characters.");
+  }
+})();
+
 const http = require("http");
 const app = require("./app.js");
 const { ENV_VARIABLE } = require("./constants/env");

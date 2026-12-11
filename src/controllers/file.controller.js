@@ -55,9 +55,11 @@ exports.uploadFiles = async (files) => {
 };
 
 // Function to get file by ID
-exports.getFileById = async (id) => {
+exports.getFileById = async (id, company_id) => {
   try {
-    const file = await employeeDocumentRepos.findByPk(id);
+    const file = await employeeDocumentRepos.findOne({
+      where: { id, company_id },
+    });
     if (!file) {
       throw new Error("File not found");
     }
@@ -68,9 +70,11 @@ exports.getFileById = async (id) => {
 };
 
 // Function to get all files
-exports.getAllFiles = async () => {
+exports.getAllFiles = async (company_id) => {
   try {
-    const files = await employeeDocumentRepos.findAll();
+    const files = await employeeDocumentRepos.findAll({
+      where: { company_id },
+    });
     return files;
   } catch (err) {
     throw new Error("Error fetching files: " + err.message);

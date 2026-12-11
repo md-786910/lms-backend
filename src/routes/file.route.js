@@ -11,6 +11,12 @@ const { STATUS_CODE } = require("../constants/statusCode");
 
 const router = express.Router();
 
+// listing / fetching stored documents is admin-only and company-scoped
+const adminOnly = (req, res, next) =>
+  ["admin", "light_admin"].includes(req.user?.role)
+    ? next()
+    : next(new AppError("Forbidden", STATUS_CODE.FORBIDDEN));
+
 router.post("/upload", (req, res, next) => {
   const form = new formidable.IncomingForm();
 
@@ -49,10 +55,10 @@ router.post("/upload", (req, res, next) => {
 });
 
 // Get file by ID route
-router.get("/file/:id", async (req, res) => {
+router.get("/file/:id", adminOnly, async (req, res) => {
   const { id } = req.params;
   try {
-    const file = await getFileById(id);
+    const file = await getFileById(id, req.user.company_id);
     return res.redirect(file.filePath);
   } catch (err) {
     console.error("Error fetching file:", err);
@@ -63,9 +69,9 @@ router.get("/file/:id", async (req, res) => {
 });
 
 // Get all files route
-router.get("/files", async (req, res) => {
+router.get("/files", adminOnly, async (req, res) => {
   try {
-    const files = await getAllFiles();
+    const files = await getAllFiles(req.user.company_id);
     return res.json(files);
   } catch (err) {
     console.error("Error fetching files:", err);

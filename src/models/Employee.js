@@ -3,6 +3,14 @@ const { TABLE_MODEL_MAPPING, TABLE_NAME } = require("../constants/table");
 
 module.exports = (sequelize, DataTypes) => {
   class Employee extends Model {
+    // never serialize credentials into API responses
+    toJSON() {
+      const values = { ...this.get() };
+      delete values.password;
+      delete values.password_without_hash;
+      return values;
+    }
+
     static associate(models) {
       this.hasOne(models[TABLE_MODEL_MAPPING[TABLE_NAME.DEPARTMENT]], {
         foreignKey: "id",

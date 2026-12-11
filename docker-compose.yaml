@@ -30,14 +30,14 @@ services:
       - POSTGRES_PASSWORD=postgres
       - POSTGRES_DB=lms
     ports:
-      - 37432:5432
+      - "127.0.0.1:37432:5432" # localhost only
     volumes:
       - postgres_data:/var/lib/postgresql/data
 
   redis:
     image: "bitnami/redis:latest"
     ports:
-      - "16379:6379"
+      - "127.0.0.1:16379:6379" # localhost only
     environment:
       - REDIS_REPLICATION_MODE=master
       - REDIS_PASSWORD=my_master_password

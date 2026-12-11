@@ -11,6 +11,10 @@ employeeFileRouter.get("/download/:month", (req, res) => {
   if (!month) {
     month = month_in_digit;
   }
+  // only a plain month number may reach the filesystem path (no "../")
+  if (!/^\d{1,2}$/.test(String(month))) {
+    return res.status(400).json({ error: "Invalid month" });
+  }
   const { id: employee_id } = req.user;
   const fileName = "salary_slip.pdf";
 
