@@ -27,47 +27,37 @@ function initSocket(server) {
       return;
     }
 
-    // Save mapping
-    await redis.set(`socket:${socketId}`, userId, { EX: 60 * 60 });
-    await redis.set(`user:${userId}:socket`, socketId);
+    // Every open tab joins, so all of them get live updates (also after a reconnect)
+    socket.join(`user:${userId}`);
+    if (companyId) socket.join(`company:${companyId}`);
 
-    if (companyId) {
-      const existingSocketId = await redis.get(
-        `user:${userId}:company:${companyId}`
-      );
-
-      if (existingSocketId) {
-        console.log(
-          `⚠️ User ${userId} already in company:${companyId}, skipping duplicate join.`
-        );
-        // Replace old socketId with new one
-        await redis.set(`user:${userId}:company:${companyId}`, socketId);
-      } else {
-        // First time join for this user+company
-        socket.join(`company:${companyId}`);
-        await redis.set(`user:${userId}:company:${companyId}`, socketId);
-        console.log(`✅ User ${userId} joined company:${companyId}`);
+    // Who is online, kept in Redis. Live updates don't depend on it.
+    const remember = async (work) => {
+      try {
+        await work();
+      } catch (error) {
+        console.error("Could not update the socket record in Redis:", error.message);
       }
-    }
+    };
 
-    // Handle disconnect
-    socket.on("disconnect", async () => {
-      if (companyId) {
-        const mappedSocketId = await redis.get(
-          `user:${userId}:company:${companyId}`
-        );
-        if (mappedSocketId === socketId) {
-          await redis.del(`user:${userId}:company:${companyId}`);
-          console.log(`🔌 User ${userId} left company:${companyId}`);
+    socket.on("disconnect", () =>
+      remember(async () => {
+        await redis.del(`socket:${socketId}`);
+        // A newer tab may own this record by now
+        if ((await redis.get(`user:${userId}:socket`)) === socketId) {
+          await redis.del(`user:${userId}:socket`);
         }
-      }
-      await redis.del(`socket:${socketId}`);
-      await redis.del(`user:${userId}:socket`);
-    });
+      })
+    );
 
     // Handle socket errors
     socket.on("error", (error) => {
       console.error(`[Socket Error] ID: ${socketId}`, error);
+    });
+
+    await remember(async () => {
+      await redis.set(`socket:${socketId}`, userId, { EX: 60 * 60 });
+      await redis.set(`user:${userId}:socket`, socketId);
     });
   });
 
@@ -88,17 +78,12 @@ const emitToCompany = (companyId, event, payload) => {
   getSocketIO().to(`company:${companyId}`).emit(event, payload);
 };
 
-// Emit to a specific user (single-socket mapping)
+// Emit to a specific user, in every tab they have open
 async function emitToUser(userId, event, payload) {
   try {
-    console.log({ userId, payload, event });
-    const socketId = await redis.get(`user:${userId}:socket`);
-    if (!socketId) return false;
-    console.log({ socketId });
-    const targetSocket = getSocketIO().sockets.sockets.get(socketId);
-    if (!targetSocket) return false;
-
-    targetSocket.emit(event, payload);
+    const room = `user:${userId}`;
+    if (!getSocketIO().sockets.adapter.rooms.has(room)) return false;
+    getSocketIO().to(room).emit(event, payload);
     return true;
   } catch (error) {
     console.error("Error notifying user:", error);

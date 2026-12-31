@@ -6,6 +6,7 @@ const { exec } = require("child_process");
 const path = require("path");
 const { STATUS_CODE } = require("./constants/statusCode");
 const { globalErrorHandler } = require("./middleware/globalErrorHandler");
+const { liveUpdates } = require("./middleware/liveUpdates");
 const {
   authenticateAdmin,
   authenticateEmployee,
@@ -124,6 +125,7 @@ app.use("/api/v1/file", fileRoute);
 
 // admin routes (admin)
 router.use(authenticateAdmin);
+router.use(liveUpdates);
 
 router.use("/company", companyRoute);
 router.use("/setting", settingsRoute);
@@ -144,6 +146,7 @@ router.use("/adminFile", adminFileRouter);
 
 //========================Employee router=================================================
 employeeRouter.use(authenticateEmployee);
+employeeRouter.use(liveUpdates);
 employeeRouter.use("/leave", leaveRouter);
 employeeRouter.use("/salary", salaryRouter);
 employeeRouter.use("/dashboard", employeeDashboardRouter);
