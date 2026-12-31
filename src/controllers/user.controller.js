@@ -15,6 +15,7 @@ const {
 const AppError = require("../utils/appError");
 const catchAsync = require("../utils/catchAsync");
 const sendEmail = require("../utils/sendMail");
+const { passwordResetEmail } = require("../utils/emailTemplates");
 
 async function checkIsAdminorEmploye(email) {
   let user = null;
@@ -47,7 +48,6 @@ const loginUser = catchAsync(async (req, res, next) => {
     return next(new AppError("User not found", STATUS_CODE.NOT_FOUND));
   }
   //   verify password
-  console.log({ password, hash: user.password });
   const verifyPasswrd = await verifyHashPassword(password, user.password);
   if (!verifyPasswrd) {
     return next(new AppError("Invalid password", STATUS_CODE.BAD_REQUEST));
@@ -142,39 +142,10 @@ const forgotPasswordUser = catchAsync(async (req, res, next) => {
   2. save token in database
   */
 
-  const html = `
-  <div style="font-family: Arial, sans-serif; background-color: #f6f9fc; padding: 40px; color: #333;">
-    <table width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width: 600px; margin: auto; background: #ffffff; border-radius: 8px; box-shadow: 0 4px 10px rgba(0,0,0,0.05);">
-      <tr>
-        <td style="padding: 30px; text-align: center; border-bottom: 1px solid #eee;">
-          <h2 style="margin: 0; color: #2a2a2a;">🔐 Password Reset Request</h2>
-        </td>
-      </tr>
-      <tr>
-        <td style="padding: 30px; font-size: 15px; line-height: 1.6; color: #555;">
-          <p>Hello <strong>${user.name || "User"}</strong>,</p>
-          <p>We received a request to reset your password for your <strong>LMS Account</strong>. If this was you, click the button below to securely reset your password:</p>
-          <div style="text-align: center; margin: 25px 0;">
-            <a href="${process.env.APP_URL}/reset-password?token=${token}" 
-               style="background-color: #007BFF; color: #fff; text-decoration: none; padding: 12px 24px; border-radius: 6px; font-weight: bold; display: inline-block;">
-              Reset My Password
-            </a>
-          </div>
-          <p>If the button doesn’t work, copy and paste this link into your browser:</p>
-          <p style="word-break: break-all; color: #007BFF;">
-            ${process.env.APP_URL}/reset-password?token=${token}
-          </p>
-          <p><strong>Note:</strong> This link will expire in 30 minutes for security reasons.</p>
-          <p>If you did not request this, you can safely ignore this email.</p>
-        </td>
-      </tr>
-      <tr>
-        <td style="padding: 20px; text-align: center; font-size: 12px; color: #888; border-top: 1px solid #eee;">
-          <p>© ${new Date().getFullYear()} LMS Platform. All rights reserved.</p>
-        </td>
-      </tr>
-    </table>
-  </div>`;
+  const html = passwordResetEmail({
+    name: [user.first_name, user.last_name].filter(Boolean).join(" "),
+    link: `${process.env.APP_URL}/reset-password?token=${token}`,
+  });
   await sendEmail({
     to: user.email,
     subject: "Reset password for lms account",
@@ -192,7 +163,7 @@ const resetPasswordUser = catchAsync(async (req, res, next) => {
   const { password, token } = req.body;
   // validate token
   const { id: user_id, role, company_id } = await verifyToken(token)?.sub;
-  console.log({ user_id, role, company_id, password, token });
+  console.log({ user_id, role, company_id });
   const hashPass = await hashPassword(password);
   if (role === ROLE.ADMIN) {
     await userRepos.update(

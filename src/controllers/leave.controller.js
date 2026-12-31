@@ -327,7 +327,6 @@ const employeLeaveApprove = catchAsync(async (req, res, next) => {
       id: employee_id,
     },
   });
-  console.log({ employee });
   const { first_name = "unkown" } = employee;
 
   await activityRepos.addActivity({

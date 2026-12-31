@@ -7,7 +7,6 @@ const eventEmitter = require("./eventEmitter");
 
 eventEmitter.on(eventObj.LEAVE_REQUEST, async (data) => {
   try {
-    console.log({ data });
     const { employee_id, company_id } = data;
     const employee = await employeeRepos.findOne({
       attributes: ["first_name", "last_name", "email"],

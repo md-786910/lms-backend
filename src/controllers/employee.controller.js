@@ -584,7 +584,6 @@ const updateAddressById = catchAsync(async (req, res, next) => {
       new AppError("Company ID is required", STATUS_CODE.BAD_REQUEST)
     );
   }
-  console.log(req.body);
 
   // Update employee with req.body data
   const addressExist = await employeeAddressRepos.findOne({
