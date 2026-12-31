@@ -3,13 +3,11 @@ const eventObj = require("../events/events");
 const EventEmiter = require("events");
 const sendEmail = require("../utils/sendMail");
 const {
-  welcomeEmail,
   leaveApprovedEmail,
   leaveRejectedEmail,
   leaveRequestedEmail,
 } = require("../utils/emailTemplates");
 const {
-  companyRepos,
   employeeRepos,
   leaveRequestRepos,
   userRepos,
@@ -17,36 +15,14 @@ const {
 } = require("../repository/base");
 const eventEmitter = new EventEmiter();
 
-eventEmitter.on(eventObj.ADD_NEW_EMPLOYEE, async (data) => {
-  const { employee, token } = data;
-
-  // The invite still goes out if the company name can't be read
-  const company = await companyRepos
-    .findOne({
-      attributes: ["company_name"],
-      where: { id: employee.company_id },
-      raw: true,
-    })
-    .catch(() => null);
-  const companyName = company?.company_name?.trim() || "the team";
-
-  const html = welcomeEmail({
-    employee,
-    companyName,
-    link: `${process.env.APP_URL}/employee/verify-email?token=${token}`,
-  });
-
-  const subject = `🎉 Welcome to ${companyName} – Set Up Your Account`;
-  // send email to employee
-  await sendEmail({
-    to: employee.email,
-    subject,
-    html,
-  });
-});
+// An email or notification that fails is logged; the leave action itself is already saved
+const listen = (event, handler) =>
+  eventEmitter.on(event, (data) =>
+    handler(data).catch((error) => console.error(`${event} handler failed:`, error.message))
+  );
 
 // Approved leave
-eventEmitter.on(eventObj.APPROVED_LEAVE, async (data) => {
+listen(eventObj.APPROVED_LEAVE, async (data) => {
   const { employee_id, company_id, leave_request_id, leave_type } = data;
   const employee = await employeeRepos.findOne({
     attributes: ["first_name", "last_name", "email"],
@@ -75,7 +51,7 @@ eventEmitter.on(eventObj.APPROVED_LEAVE, async (data) => {
 });
 
 // Reject leave
-eventEmitter.on(eventObj.REJECTED_LEAVE, async (data) => {
+listen(eventObj.REJECTED_LEAVE, async (data) => {
   const { employee_id, company_id, leave_request_id } = data;
   const employee = await employeeRepos.findOne({
     attributes: ["first_name", "last_name", "email"],
@@ -104,7 +80,7 @@ eventEmitter.on(eventObj.REJECTED_LEAVE, async (data) => {
 });
 
 // request leave by employee
-eventEmitter.on(eventObj.LEAVE_REQUEST, async (data) => {
+listen(eventObj.LEAVE_REQUEST, async (data) => {
   const {
     employee_id,
     company_id,
@@ -141,7 +117,7 @@ eventEmitter.on(eventObj.LEAVE_REQUEST, async (data) => {
 });
 
 // NOTIFUCATION=================================================================
-eventEmitter.on(eventObj.LEAVE_REQUEST, async (data) => {
+listen(eventObj.LEAVE_REQUEST, async (data) => {
   try {
     const { employee_id, company_id, leave_type } = data;
     const employee = await employeeRepos.findOne({
@@ -179,7 +155,7 @@ eventEmitter.on(eventObj.LEAVE_REQUEST, async (data) => {
   }
 });
 
-eventEmitter.on(eventObj.REJECTED_LEAVE, async (data) => {
+listen(eventObj.REJECTED_LEAVE, async (data) => {
   try {
     const { employee_id, company_id, leave_request_id } = data;
     const employee = await employeeRepos.findOne({
@@ -206,7 +182,7 @@ eventEmitter.on(eventObj.REJECTED_LEAVE, async (data) => {
 });
 
 // approve
-eventEmitter.on(eventObj.APPROVED_LEAVE, async (data) => {
+listen(eventObj.APPROVED_LEAVE, async (data) => {
   try {
     const { employee_id, company_id } = data;
     const employee = await employeeRepos.findOne({

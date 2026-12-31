@@ -19,6 +19,15 @@ module.exports = (sequelize, DataTypes) => {
         type: DataTypes.STRING,
         allowNull: true,
       },
+      // who uploaded it; employee_id is empty for HR. Files from before this check have neither.
+      company_id: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+      },
+      employee_id: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+      },
     },
     {
       sequelize,

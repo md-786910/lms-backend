@@ -1,5 +1,6 @@
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcrypt");
+const { randomUUID } = require("crypto");
 const { ENV_VARIABLE } = require("../constants/env");
 
 const jwtExpiry = ENV_VARIABLE.JWT_EXPIRATION || 60; // Default to 60 minutes if not set
@@ -12,6 +13,8 @@ const generateToken = (user, expiration = "7d") => {
     ENV_VARIABLE.JWT_SECRET,
     {
       expiresIn: expiration,
+      // makes every token different, also for two logins in the same second
+      jwtid: randomUUID(),
     }
   );
 };

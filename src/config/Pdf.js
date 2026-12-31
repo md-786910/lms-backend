@@ -3,11 +3,6 @@ const puppeteer = require("puppeteer");
 const fs = require("fs");
 const path = require("path");
 
-// Read the SVG file and convert it to base64
-const svgFilePath = path.resolve(path.join(__dirname, "../logo/leanport.png")); // Replace with your SVG file path
-const svgContent = fs.readFileSync(svgFilePath);
-const base64Svg = Buffer.from(svgContent).toString("base64");
-
 class Pdf {
   static async initBrowser() {
     if (!Pdf.browser) {
@@ -41,10 +36,7 @@ class Pdf {
     page.setDefaultNavigationTimeout(0);
     try {
       viewPath = path.join(__dirname, `../views/${viewPath}`);
-      const html = await ejs.renderFile(`${viewPath}`, {
-        ...data,
-        logo: base64Svg,
-      });
+      const html = await ejs.renderFile(`${viewPath}`, data);
       await page.setContent(html);
       const pdfOptions = {
         format: "A4",

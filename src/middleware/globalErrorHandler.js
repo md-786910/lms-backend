@@ -80,11 +80,11 @@ const {
 } = require("sequelize");
 const { STATUS_CODE } = require("../constants/statusCode");
 
-const isDev = process.env.NODE_ENV !== "production";
-
 module.exports.globalErrorHandler = (err, req, res, next) => {
   let statusCode = err.statusCode || 500;
   let message = err.message || "Internal Server Error";
+  // details stay in the server log, never in the answer
+  if (statusCode >= 500) console.error(err);
 
   // Helper for formatting Joi errors
   const formatJoiMessage = (error) => {
@@ -124,7 +124,6 @@ module.exports.globalErrorHandler = (err, req, res, next) => {
       statusCode,
       message,
       errors: formattedErrors,
-      ...(isDev && { stack: err.stack }),
     });
   }
 
@@ -177,7 +176,6 @@ module.exports.globalErrorHandler = (err, req, res, next) => {
     status: "error",
     statusCode,
     message,
-    ...(isDev && { stack: err.stack }),
   };
   return res.status(statusCode).json(errorResponse);
 };

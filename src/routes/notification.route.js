@@ -1,30 +1,20 @@
 const express = require("express");
-const { emitToUser } = require("../config/initsocket");
 const { STATUS_CODE } = require("../constants/statusCode");
 const { notificationRepos } = require("../repository/base");
-const { not } = require("joi");
 const { ROLE } = require("../constants/user");
 
 const notificationRouter = express.Router();
 
-// fire notification
-notificationRouter.route("/").get((req, res) => {
-  const { userId } = req.query;
-  const payload = {
-    message: "This is a test notification",
-  };
-  emitToUser(userId, "notify:user", payload, {
-    message: payload.message,
-  });
-  res.status(STATUS_CODE.OK).json({
-    status: true,
-    message: "Notification sent",
-  });
-});
-
 // get all notifications for a user
 notificationRouter.get("/admin", async (req, res) => {
-  const { company_id } = req.user;
+  const { company_id, role } = req.user;
+  if (role === ROLE.EMPLOYEE) {
+    return res.status(STATUS_CODE.FORBIDDEN).json({
+      status: false,
+      message: "You are not authorized to view these notifications",
+      data: null,
+    });
+  }
   const notifications = await notificationRepos.findAll({
     where: { company_id, role: [ROLE.ADMIN, ROLE.LIGHT_ADMIN] },
     order: [["createdAt", "DESC"]],
@@ -58,7 +48,7 @@ notificationRouter.get("/read/:id", async (req, res) => {
       message: "Notification id is required",
     });
   }
-  const { company_id } = req.user;
+  const { company_id, role, id: user_id } = req.user;
   await notificationRepos.update(
     {
       read: true,
@@ -67,6 +57,8 @@ notificationRouter.get("/read/:id", async (req, res) => {
       where: {
         id,
         company_id,
+        // employees can only mark their own
+        ...(role === ROLE.EMPLOYEE && { user_id, role: ROLE.EMPLOYEE }),
       },
     }
   );

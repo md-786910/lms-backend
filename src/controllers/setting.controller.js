@@ -367,6 +367,18 @@ const deleteDesignation = catchAsync(async (req, res, next) => {
   if (!designation) {
     return next(new AppError("designation not found", STATUS_CODE.NOT_FOUND));
   }
+  const inUse = await employeeRepos.findOne({
+    attributes: ["id"],
+    where: { designation_id: id, company_id },
+  });
+  if (inUse) {
+    return next(
+      new AppError(
+        "This job title is used by at least one employee. Give them another title first, or edit this one.",
+        STATUS_CODE.BAD_REQUEST
+      )
+    );
+  }
   await designation.destroy();
   res.status(STATUS_CODE.OK).json({
     status: true,

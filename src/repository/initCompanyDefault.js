@@ -78,18 +78,16 @@ module.exports = async (company_id) => {
 
     // @default designation
     const departments = await departmentRepos.findAll({
-      attributes: ["id"],
+      attributes: ["id", "name"],
       where: {
         company_id,
       },
       raw: true,
     });
-    const departmentIds = departments?.map((department) => department?.id);
-    for (const designation of designationsData) {
+    for (const { title, department } of designationsData) {
       await designationRepos.create({
-        ...designation,
-        department_id:
-          departmentIds[Math.floor(Math.random() * (departmentIds.length - 1))],
+        title,
+        department_id: departments.find(({ name }) => name === department)?.id,
         company_id,
       });
     }

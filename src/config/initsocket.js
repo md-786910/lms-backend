@@ -1,5 +1,6 @@
 const { Server } = require("socket.io");
 const redisConfig = require("./redis");
+const { corsOrigin } = require("./origins");
 const redis = redisConfig.redisClient;
 let io;
 
@@ -7,29 +8,37 @@ function initSocket(server) {
   io = new Server(server, {
     path: "/realtime",
     cors: {
-      origin: "*", // TODO: restrict in production
+      origin: corsOrigin,
       methods: ["GET", "POST"],
     },
   });
 
+  // Only people who are logged in, and only as themselves
+  io.use(async (socket, next) => {
+    try {
+      // loaded here because the models load this file too
+      const { accountFromToken } = require("../helpers/session");
+      const account = await accountFromToken(socket.handshake.auth?.token);
+      if (!account) return next(new Error("Please login to continue"));
+      socket.data.userId = `${account.role}_${account.id}`;
+      socket.data.companyId = account.company_id;
+      next();
+    } catch (error) {
+      next(new Error("Please login to continue"));
+    }
+  });
+
   io.on("connection", async (socket) => {
     const socketId = socket.id;
-    const userId = socket.handshake.query.userId ?? null;
-    const companyId = socket.handshake.query.companyId ?? null;
+    const { userId, companyId } = socket.data;
 
     console.log(
       `[Socket Connected] ${socketId} user=${userId} company=${companyId}`
     );
 
-    if (!userId) {
-      console.warn(`❌ No userId provided. Disconnecting socket: ${socketId}`);
-      socket.disconnect(true);
-      return;
-    }
-
     // Every open tab joins, so all of them get live updates (also after a reconnect)
     socket.join(`user:${userId}`);
-    if (companyId) socket.join(`company:${companyId}`);
+    socket.join(`company:${companyId}`);
 
     // Who is online, kept in Redis. Live updates don't depend on it.
     const remember = async (work) => {
@@ -91,8 +100,14 @@ async function emitToUser(userId, event, payload) {
   }
 }
 
+// Closes every open tab's live connection of this account
+function disconnectUser(userId) {
+  io?.in(`user:${userId}`).disconnectSockets(true);
+}
+
 module.exports = {
   initSocket,
+  disconnectUser,
   emitToCompany,
   emitToUser,
 };

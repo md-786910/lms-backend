@@ -101,7 +101,15 @@ function numberToWords(num) {
     );
   }
 
-  return ("Indian Rupee " + inWords(num).trim() + " Only").replace(/\s+/g, " ");
+  const totalPaise = Math.round((Number(num) || 0) * 100);
+  const rupees = Math.floor(totalPaise / 100);
+  const paise = totalPaise % 100;
+  return (
+    "Indian Rupee " +
+    (inWords(rupees).trim() || "Zero") +
+    (paise ? " and " + inWords(paise) + " Paise" : "") +
+    " Only"
+  ).replace(/\s+/g, " ");
 }
 
 /**

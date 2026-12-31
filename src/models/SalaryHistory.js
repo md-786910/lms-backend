@@ -8,7 +8,7 @@ const {
   numberToWords,
 } = require("../config/appConfig");
 const Pdf = require("../config/Pdf");
-const year = dayjs().year();
+const { companyLogo } = require("../helpers/companyLogo");
 module.exports = (sequelize, DataTypes) => {
   class SalaryHistory extends Model {
     static associate(models) {
@@ -19,51 +19,44 @@ module.exports = (sequelize, DataTypes) => {
       });
     }
 
-    // generate pdf
+    // generate pdf for one month's `pay` (a row from helpers/lossOfPay); is_launched only previews it and tells nobody
     static async generatePDF(data) {
-      const { employee_id, company_id, is_launched = false } = data;
-      const pay_period = dayjs().format("MMMM YYYY");
+      const {
+        pay,
+        employee_id,
+        company_id,
+        month: current_month = dayjs().month() + 1,
+        year = dayjs().year(),
+        is_launched = false,
+      } = data;
+      const period = dayjs(new Date(year, current_month - 1, 1));
+      const pay_period = period.format("MMMM YYYY");
       const pay_date = convertToDate(new Date());
-      const current_month = dayjs().month() + 1;
-      const month_name = dayjs().format("MMMM");
-      const month_days = dayjs().daysInMonth();
+      const month_name = period.format("MMMM");
+      const month_days = period.daysInMonth();
       try {
         const {
           Company,
           Employee,
           Designation,
           EmployeePersonalInformation,
-          SalaryHistory,
           EmployeeSalary,
-          LeaveRequest,
           Notification,
           Activity,
         } = sequelize.models;
         const company = await Company.findByPk(company_id, {
-          attributes: ["company_name", "address"],
+          attributes: ["company_name", "address", "logo"],
           raw: true,
         });
 
-        // employee leave lequest
-        const leave_count = await LeaveRequest.findAll({
-          attributes: ["total_days"],
-          where: {
-            employee_id,
-            company_id,
-            status: "approved",
-          },
-        });
-
-        let total_leave = 0;
-        for (const leave of leave_count) {
-          total_leave += parseFloat(leave?.total_days || 0);
-        }
-        total_leave = total_leave.toFixed(1);
-
-        // <%= pay_period %>
-
         let employee = await Employee.findOne({
-          attributes: ["first_name", "last_name", "date_of_joining"],
+          attributes: [
+            "id",
+            "first_name",
+            "last_name",
+            "employee_no",
+            "date_of_joining",
+          ],
           where: {
             company_id,
             id: employee_id,
@@ -97,13 +90,19 @@ module.exports = (sequelize, DataTypes) => {
           ],
         });
         employee = JSON.parse(JSON.stringify(employee));
+
+        employee.date_of_joining = convertToDate(employee.date_of_joining);
+        const hra = parseFloat(employee.employee_salary.hra) || 0;
+        const cca = parseFloat(employee.employee_salary.cca) || 0;
         const hraYTD = formatPrice(
           current_month * parseFloat(employee.employee_salary.hra || 0)
         );
         // employee salary
         let total_epf =
+          (Number(employee.employee_salary?.epf) || 0) +
           (employee.employee_salary?.epf_admin || 0) +
           (employee.employee_salary?.epf_pension || 0);
+        if (!employee.employee_salary?.is_epf_applicable) total_epf = 0;
 
         employee.employee_salary.salary_with_allowance = formatPrice(
           parseFloat(employee.employee_salary.salary_with_allowance) || 0
@@ -114,12 +113,10 @@ module.exports = (sequelize, DataTypes) => {
         employee.employee_salary.hra = formatPrice(
           parseFloat(employee.employee_salary.hra) || 0
         );
-        employee.employee_salary.bonus = formatPrice(
-          parseFloat(employee.employee_salary.bonus) || 0
-        );
-        employee.employee_salary.cca = formatPrice(
-          parseFloat(employee.employee_salary.cca) || 0
-        );
+        employee.employee_salary.cca =
+          parseFloat(employee.employee_salary.cca) > 0
+            ? formatPrice(parseFloat(employee.employee_salary.cca))
+            : null;
         employee.employee_salary.epf_pension = formatPrice(
           parseFloat(employee.employee_salary.epf_pension) || 0
         );
@@ -127,15 +124,9 @@ module.exports = (sequelize, DataTypes) => {
           parseFloat(employee.employee_salary.epf_admin) || 0
         );
 
-        let salary = await SalaryHistory.findOne({
-          attributes: ["base_salary", "deduction", "net_salary", "salary"],
-          where: {
-            company_id,
-            employee_id,
-            month_in_digit: current_month,
-          },
-        });
-        salary = JSON.parse(JSON.stringify(salary));
+        const salary = { ...pay };
+        const lop_days = Number(pay.lop_days) || 0;
+        const lop_amount = Number(pay.lop_amount) || 0;
         const basicYTD = formatPrice(
           current_month * parseFloat(salary.base_salary || 0)
         );
@@ -144,26 +135,46 @@ module.exports = (sequelize, DataTypes) => {
         const epfYTD = formatPrice(current_month * total_epf);
 
         // salary
+        // If the salary setup changed after this month, its HRA and CCA don't belong on this
+        // payslip: show the month's own allowances as one line so the rows still add up.
+        const month_allowances =
+          (Number(salary.salary) || 0) -
+          (Number(salary.base_salary) || 0) -
+          (Number(salary.bonus) || 0);
+        const allowances =
+          Math.abs(month_allowances - hra - cca) > 0.5
+            ? formatPrice(month_allowances)
+            : null;
+        total_epf = Math.min(total_epf, Number(salary.deduction) || 0);
+        const other_deduction = (Number(salary.deduction) || 0) - total_epf;
+        salary.bonus = salary.bonus > 0 ? formatPrice(salary.bonus) : null;
         salary.base_salary = formatPrice(salary.base_salary);
-        salary.deduction = formatPrice(salary.deduction);
+        salary.deduction = formatPrice(
+          (Number(salary.deduction) || 0) + lop_amount
+        );
         salary.net_salary = formatPrice(salary.net_salary);
         salary.salary = formatPrice(salary.salary);
         console.log({ amount_in_inr });
         const result = {
           company,
+          logo: await companyLogo(company),
           employee,
           pay_period,
           pay_date,
           salary,
           month_name: month_name.toLocaleUpperCase(),
-          year: dayjs().year(),
+          year,
           month_days,
           total_epf: formatPrice(total_epf),
+          other_deduction:
+            other_deduction > 0.005 ? formatPrice(other_deduction) : null,
           amount_in_inr,
           basicYTD,
           hraYTD,
           epfYTD,
-          total_leave,
+          lop_days,
+          lop_amount: lop_amount > 0 ? formatPrice(lop_amount) : null,
+          allowances,
         };
         // generate pdf
         const folder = `document/${year}/${employee_id}/${current_month}/`;
@@ -176,16 +187,21 @@ module.exports = (sequelize, DataTypes) => {
           return false;
         }
 
+        // A preview is only for HR
+        if (is_launched) {
+          return pdf;
+        }
+
         // fire notification
         await Notification.notifyUser({
           user_id: employee_id,
           company_id,
           title:
             "Your salary slip has been generated for the month of " +
-            month_name,
+            pay_period,
           message:
             "Your salary slip has been generated for the month of " +
-            month_name,
+            pay_period,
           role: "employee",
         });
 
@@ -193,17 +209,13 @@ module.exports = (sequelize, DataTypes) => {
           company_id,
           employee_id,
           title:
-            "Salary slip has been generated for the month of " + month_name,
+            "Salary slip has been generated for the month of " + pay_period,
           message:
-            "Salary slip has been generated for the month of " + month_name,
+            "Salary slip has been generated for the month of " + pay_period,
           role: "employee",
         });
         console.log(folder + name);
-        if (is_launched) {
-          return pdf;
-        } else {
-          return folder + name;
-        }
+        return folder + name;
       } catch (error) {
         console.log({ error });
         return false;
@@ -235,6 +247,15 @@ module.exports = (sequelize, DataTypes) => {
       },
       net_salary: {
         type: DataTypes.FLOAT,
+      },
+      // Unpaid leave, saved when the month is paid. Empty: paid before this was worked out.
+      lop_days: {
+        type: DataTypes.FLOAT,
+        allowNull: true,
+      },
+      lop_amount: {
+        type: DataTypes.FLOAT,
+        allowNull: true,
       },
       status: {
         type: DataTypes.ENUM,

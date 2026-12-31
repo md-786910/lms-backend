@@ -16,7 +16,7 @@ class RedisInitWithQueues {
     };
 
     logger.info(
-      `Redis connection details: ${JSON.stringify(this.redisConnection)}`
+      `Redis connection: ${this.redisConnection.host}:${this.redisConnection.port}`
     );
     logger.info("info", "Connecting to Redis...");
     this.redisClient = createClient({
@@ -24,7 +24,7 @@ class RedisInitWithQueues {
         host: ENV_VARIABLE.REDIS_HOST || "localhost",
         port: ENV_VARIABLE.REDIS_PORT || 16379,
       },
-      password: "my_master_password",
+      password: ENV_VARIABLE.REDIS_PASSWORD,
     });
 
     this.redisClient
@@ -41,7 +41,7 @@ class RedisInitWithQueues {
         host: ENV_VARIABLE.REDIS_HOST || "localhost",
         port: ENV_VARIABLE.REDIS_PORT || 16379,
       },
-      password: "my_master_password",
+      password: ENV_VARIABLE.REDIS_PASSWORD,
     });
 
     this.publish_subscribe_client

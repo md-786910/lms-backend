@@ -86,7 +86,7 @@ module.exports = (sequelize, DataTypes) => {
       },
       gender: {
         type: DataTypes.ENUM,
-        values: ["male", "female", "other"],
+        values: ["male", "female", "other", "prefer-not-to-say"],
       },
       martial_status: {
         type: DataTypes.ENUM,

@@ -119,11 +119,12 @@ const creditExtraWorkLeave = async ({ submission, transaction }) => {
   );
 };
 
-const ensureFilesExist = async (fileIds) => {
+// Only files this employee uploaded
+const ensureFilesExist = async (fileIds, { company_id, employee_id }) => {
   const uniqueFileIds = [...new Set(fileIds.map(Number))];
   const files = await fileRepos.findAll({
     attributes: ["id"],
-    where: { id: { [Op.in]: uniqueFileIds } },
+    where: { id: { [Op.in]: uniqueFileIds }, company_id, employee_id },
   });
   if (files.length !== uniqueFileIds.length) {
     throw new AppError("One or more evidence files were not found", STATUS_CODE.BAD_REQUEST);
@@ -137,7 +138,7 @@ const createProofOfWork = catchAsync(async (req, res, next) => {
 
   let uniqueFileIds;
   try {
-    uniqueFileIds = await ensureFilesExist(file_ids);
+    uniqueFileIds = await ensureFilesExist(file_ids, { company_id, employee_id });
   } catch (error) {
     return next(error);
   }

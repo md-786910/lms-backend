@@ -1,10 +1,12 @@
 const { ENV_VARIABLE } = require("../constants/env");
 const transporter = require("./nodemailer");
+const { isMailSetUp } = require("./mailStatus");
 
 async function sendEmail({ to, subject, html, from = ENV_VARIABLE.SMTP_USER }) {
-  if (!transporter) {
-    console.error("❌ Transporter not initialized. Email not sent.");
-    return;
+  // Fail loudly: callers must not report an email as sent when it wasn't
+  if (!transporter || !isMailSetUp()) {
+    console.error("❌ Email not sent: SMTP_HOST and SMTP_USER are not set in .env");
+    throw new Error("Email is not set up on this server");
   }
 
   //   process html with corect data mapping

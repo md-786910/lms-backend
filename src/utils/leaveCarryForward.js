@@ -295,7 +295,7 @@ const buildAggregateLeaveStats = ({
   };
 };
 
-const buildLeaveMonthlySummaryRecords = ({ employees, employeeLeaves, leaveRequests, year, prefixByDepartment = {} }) => {
+const buildLeaveMonthlySummaryRecords = ({ employees, employeeLeaves, leaveRequests, year }) => {
   const monthlyByEmployee = buildEmployeeMonthlyAvailedMap(leaveRequests, year);
   const employeeLeaveMap = {};
 
@@ -312,11 +312,10 @@ const buildLeaveMonthlySummaryRecords = ({ employees, employeeLeaves, leaveReque
 
   for (const employee of employees) {
     const employeeId = Number(employee.id);
-    const pref = prefixByDepartment[employee.department_id] ?? "EMP";
     const summary = {
       employee_id: employeeId,
       name: `${employee.first_name} ${employee.last_name || ""}`.trim().toUpperCase(),
-      employee_no: `${pref}-${employeeId}`,
+      employee_no: employee.employee_no || `EMP-${employeeId}`,
       total: 0,
       total_deduction: 0,
     };

@@ -3,7 +3,6 @@ const {
   employeeRepos,
   employeLeaveRepos,
   employeeLeaveMonthlySummaryRepos,
-  prefixRepos,
   activityRepos,
   extraWorkLeaveBalanceRepos,
   extraWorkLeaveTransactionRepos,
@@ -161,13 +160,6 @@ const getAllEmployeLeavs = catchAsync(async (req, res, next) => {
   });
 
   for (const key in leaves) {
-    const prefix = await prefixRepos.findOne({
-      attributes: ["name"],
-      where: {
-        id: leaves[key].employee.department_id,
-      },
-    });
-
     if (leaves[key].request_type === FLOATING_LEAVE_TYPE) {
       attachFloatingLeaveType(leaves[key]);
     } else if (leaves[key].request_type === EXTRA_WORK_LEAVE_TYPE) {
@@ -184,8 +176,9 @@ const getAllEmployeLeavs = catchAsync(async (req, res, next) => {
       leaves[key].dataValues.leave_type = empLeave;
     }
 
-    const pref = prefix?.name ?? "EMP";
-    leaves[key].employee.employee_no = `${pref}-${leaves[key].employee?.id}`;
+    if (leaves[key].employee && !leaves[key].employee.employee_no) {
+      leaves[key].employee.employee_no = `EMP-${leaves[key].employee.id}`;
+    }
   }
 
   res.status(200).json({
@@ -695,7 +688,7 @@ const getYearlyLeaveSummary = catchAsync(async (req, res, next) => {
 
   const employees = await employeeRepos.findAll({
     where: employeeWhere,
-    attributes: ["id", "first_name", "last_name", "department_id", "date_of_joining"],
+    attributes: ["id", "first_name", "last_name", "employee_no", "department_id", "date_of_joining"],
     order: [["first_name", "ASC"]],
   });
 
@@ -706,22 +699,11 @@ const getYearlyLeaveSummary = catchAsync(async (req, res, next) => {
     },
   });
 
-  const departmentIds = [...new Set(employees.map((emp) => emp.department_id).filter(Boolean))];
-  const prefixes = await prefixRepos.findAll({
-    attributes: ["id", "name"],
-    where: { id: { [Op.in]: departmentIds } },
-  });
-  const prefixByDepartment = prefixes.reduce((acc, prefix) => {
-    acc[prefix.id] = prefix.name;
-    return acc;
-  }, {});
-
   const { summaries: result, records } = buildLeaveMonthlySummaryRecords({
     employees,
     employeeLeaves,
     leaveRequests,
     year: parsedYear,
-    prefixByDepartment,
   });
 
   await syncLeaveMonthlySummaryRecords({

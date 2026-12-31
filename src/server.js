@@ -9,6 +9,14 @@ const { initSocket } = require("./config/initsocket.js");
 // create an HTTP server
 const server = http.createServer(app);
 
+// Anyone who knows or guesses this secret can log in as anyone, so never run with a weak one
+if (!ENV_VARIABLE.JWT_SECRET || ENV_VARIABLE.JWT_SECRET.length < 32) {
+  console.error(
+    "JWT_SECRET is missing or too short. Set a random value of at least 32 characters in .env"
+  );
+  process.exit(1);
+}
+
 const PORT = ENV_VARIABLE.PORT || 8000;
 // CORS configuration
 

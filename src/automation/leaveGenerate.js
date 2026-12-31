@@ -14,6 +14,7 @@ const {
 const sendEmail = require("../utils/sendMail");
 const buildHtmlReport = require("../utils/leaveReportTemplate");
 const { getMonthRange } = require("../config/appConfig");
+const { reportRecipients } = require("../helpers/reportRecipients");
 
 async function generateApprovedLeaveSummary() {
   try {
@@ -81,15 +82,23 @@ async function generateApprovedLeaveSummary() {
       const html = buildHtmlReport(results, templateRange);
       const subject = `Approved Leave Summary – ${monthName} ${year}`;
 
-      const to = process.env.LEAVE_REPORT_TO || "hr@yourcompany.com";
+      const to = await reportRecipients(company.id);
+      if (!to.length) {
+        console.log(`No admin found for company ${company.company_name}. Skipping email.`);
+        continue;
+      }
 
-      await sendEmail({
-        to,
-        subject,
-        html,
-      });
-
-      console.log(`Leave report email sent successfully for ${company.company_name}.`);
+      try {
+        await sendEmail({
+          to,
+          subject,
+          html,
+        });
+        console.log(`Leave report email sent successfully for ${company.company_name}.`);
+      } catch (error) {
+        // one bad address must not stop the other companies' reports
+        console.error(`Leave report not sent for ${company.company_name}:`, error.message);
+      }
     }
 
     console.log("All leave reports processed.");

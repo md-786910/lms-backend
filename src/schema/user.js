@@ -35,6 +35,7 @@ const verifyEmployee = Joi.object({
 });
 
 const changePassword = Joi.object({
+  current_password: Joi.string().max(128).required(),
   password: Joi.string().min(6).max(128).required(),
   confirm_password: Joi.string().valid(Joi.ref("password")).required(),
 });

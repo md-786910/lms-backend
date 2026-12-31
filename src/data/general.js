@@ -61,7 +61,7 @@ const designationIndex = {
 };
 
 const designationsData = departmentsData.map((dept, index) => ({
-  department_id: Math.floor(Math.random() * departmentsData.length) + 1,
+  department: dept.name,
   title: designationIndex[index],
 }));
 

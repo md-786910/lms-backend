@@ -16,6 +16,8 @@ const utc = require("dayjs/plugin/utc");
 const timezone = require("dayjs/plugin/timezone");
 const { getMonthRange } = require("../config/appConfig");
 const sendEmail = require("../utils/sendMail");
+const AppError = require("../utils/appError");
+const { reportRecipients } = require("../helpers/reportRecipients");
 const buildHtmlReport = require("../utils/leaveReportTemplate");
 const {
   buildLeaveMonthlySummaryRecords,
@@ -326,13 +328,25 @@ const sendLeaveReport = catchAsync(async (req, res, next) => {
 
   const html = buildHtmlReport(results, templateRange);
   const subject = `Approved Leave Summary - ${templateRange.monthName} ${templateRange.prevYear}`;
-  const to = process.env.LEAVE_REPORT_TO || "hr@yourcompany.com";
+  const to = await reportRecipients(company_id);
+  if (!to.length) {
+    return next(new AppError("No admin to send the report to", STATUS_CODE.NOT_FOUND));
+  }
 
-  await sendEmail({
-    to,
-    subject,
-    html,
-  });
+  try {
+    await sendEmail({
+      to,
+      subject,
+      html,
+    });
+  } catch (error) {
+    return next(
+      new AppError(
+        "The report could not be sent. Email isn't working right now. You can download it instead.",
+        STATUS_CODE.SERVICE_UNAVAILABLE
+      )
+    );
+  }
 
   res.status(STATUS_CODE.OK).json({
     status: true,
@@ -340,7 +354,11 @@ const sendLeaveReport = catchAsync(async (req, res, next) => {
   });
 });
 const escapeCsv = (value) => {
-  const stringValue = String(value ?? "");
+  let stringValue = String(value ?? "");
+  // A leading = + - @ would run as a formula in Excel
+  if (typeof value !== "number" && /^[=+\-@\t\r]/.test(stringValue)) {
+    stringValue = `'${stringValue}`;
+  }
   if (/[",\r\n]/.test(stringValue)) {
     return `"${stringValue.replace(/"/g, '""')}"`;
   }

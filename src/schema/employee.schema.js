@@ -5,7 +5,7 @@ const addEmployee = joi.object({
   last_name: joi.string().allow("", null),
   email: joi.string().email().required(),
   phone_number: joi.number().required(),
-  gender: joi.string().valid("male", "female", "other").required(),
+  gender: joi.string().valid("male", "female", "other", "prefer-not-to-say").required(),
   martial_status: joi
     .string()
     .valid("single", "married", "divorced", "widowed")
@@ -22,7 +22,7 @@ const updateBasicInfo = joi.object({
   last_name: joi.string().allow("", null),
   email: joi.string().email().required(),
   phone_number: joi.number().required(),
-  gender: joi.string().valid("male", "female", "other").allow("", null),
+  gender: joi.string().valid("male", "female", "other", "prefer-not-to-say").allow("", null),
   martial_status: joi
     .string()
     .valid("single", "married", "divorced", "widowed")

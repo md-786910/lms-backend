@@ -282,7 +282,9 @@
       <div class="header">
         <!-- Company Info -->
         <% if (logo) { %>
-           <img src="data:image/png;base64,<%= logo %>" alt="Logo" class="logo" />
+           <img src="<%= logo %>" alt="Logo" class="logo" />
+        <% } else { %>
+           <h1 style="font-size: 24px; font-weight: 700; max-width: 320px; overflow-wrap: anywhere;"><%= company?.company_name %></h1>
         <% } %>
         <div class="net-pay-highlight">
             <div class="net-pay-label">Employee Net Pay</div>
@@ -322,19 +324,19 @@
             </div>
             <div class="info-item">
                 <span class="info-label">Employee ID</span>
-                <span class="info-value"><%= employee?.employee_id || 'N/A' %></span>
+                <span class="info-value"><%= employee?.employee_no || `EMP-${employee?.id}` %></span>
             </div>
             <div class="info-item">
                 <span class="info-label">Date of Joining</span>
-                <span class="info-value"><%= new Date(employee?.date_of_joining).toLocaleDateString() %></span>
+                <span class="info-value"><%= employee?.date_of_joining %></span>
             </div>
             <div class="info-item">
                 <span class="info-label">PF A/C Number</span>
-                <span class="info-value"><%= employee?.EmployeePersonalInformation?.epf_no || 'N/A' %></span>
+                <span class="info-value"><%= employee?.personal_information?.epf_no || 'N/A' %></span>
             </div>
             <div class="info-item">
                 <span class="info-label">ESI Number</span>
-                <span class="info-value"><%= employee?.EmployeePersonalInformation?.esic_no || 'N/A' %></span>
+                <span class="info-value"><%= employee?.personal_information?.esic_no || 'N/A' %></span>
             </div>
             <div class="info-item">
                 <span class="info-label">Pay Date</span>
@@ -349,10 +351,10 @@
         <!-- Attendance Summary -->
         <div class="attendance-summary">
             <div class="attendance-item">
-                <span class="font-semibold">Paid Days:</span> <%= month_days %>
+                <span class="font-semibold">Paid Days:</span> <%= month_days - lop_days %>
             </div>
             <div class="attendance-item">
-                <span class="font-semibold">LOP Days:</span> <%= total_leave %>
+                <span class="font-semibold">LOP Days:</span> <%= lop_days %>
             </div>
         </div>
         <div style="height: 20px;"></div>
@@ -366,10 +368,29 @@
                     <span class="info-labels">Basic Salary</span>
                     <span class="font-semibold info-labels"><%= salary?.base_salary %></span>
                 </div>
+                <% if (allowances) { %>
+                <div class="table-row">
+                    <span class="info-labels">Allowances</span>
+                    <span class="font-semibold info-labels"><%= allowances %></span>
+                </div>
+                <% } else { %>
                 <div class="table-row">
                     <span class="info-labels">HRA</span>
                     <span class="font-semibold info-labels"><%= employee?.employee_salary?.hra || '0.00' %></span>
                 </div>
+                <% if (employee?.employee_salary?.cca) { %>
+                <div class="table-row">
+                    <span class="info-labels">CCA</span>
+                    <span class="font-semibold info-labels"><%= employee.employee_salary.cca %></span>
+                </div>
+                <% } %>
+                <% } %>
+                <% if (salary?.bonus) { %>
+                <div class="table-row">
+                    <span class="info-labels">Bonus</span>
+                    <span class="font-semibold info-labels"><%= salary.bonus %></span>
+                </div>
+                <% } %>
                 <!-- Fill empty rows to align with deductions if needed -->
                 <div class="table-row total-row">
                     <span class="info-labels">Gross Earnings</span>
@@ -384,12 +405,19 @@
                     <span class="info-labels">EPF Contribution</span>
                     <span class="font-semibold info-labels"><%= total_epf %></span>
                 </div>
-                <% if (salary?.deduction && parseFloat(salary.deduction) > parseFloat(total_epf)) { %>
+                <% if (other_deduction) { %>
                 <div class="table-row">
                     <span class="info-labels">Other Deductions</span>
-                    <span class="font-semibold info-labels"><%= (parseFloat(salary.deduction) - parseFloat(total_epf)).toFixed(2) %></span>
+                    <span class="font-semibold info-labels"><%= other_deduction %></span>
                 </div>
-                <% } else { %>
+                <% } %>
+                <% if (lop_amount) { %>
+                <div class="table-row">
+                    <span class="info-labels">Loss of Pay (<%= lop_days %> <%= lop_days === 1 ? "day" : "days" %>)</span>
+                    <span class="font-semibold info-labels"><%= lop_amount %></span>
+                </div>
+                <% } %>
+                <% if (!other_deduction && !lop_amount) { %>
                 <div class="table-row" style="color: transparent;">
                     <span>-</span>
                     <span>-</span>

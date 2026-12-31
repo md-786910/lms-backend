@@ -15,43 +15,48 @@ const {
 const AppError = require("../utils/appError");
 const catchAsync = require("../utils/catchAsync");
 const sendEmail = require("../utils/sendMail");
+const { mailWorks } = require("../utils/mailStatus");
 const { passwordResetEmail } = require("../utils/emailTemplates");
+const pick = require("../utils/pick");
+const { countAttempt, forgiveAttempt } = require("../helpers/attemptLimit");
+const { bearerToken, endSessions, passwordMark } = require("../helpers/session");
+const { disconnectUser } = require("../config/initsocket");
 
-async function checkIsAdminorEmploye(email) {
-  let user = null;
-  const userExist = await userRepos.findOne({
-    where: {
-      email,
-    },
-    raw: true,
-  });
-  if (userExist) {
-    user = userExist;
-  }
-  // employee
-  const employee = await employeeRepos.findOne({
-    where: {
-      email,
-    },
-    raw: true,
-  });
-  if (employee) {
-    user = employee;
-  }
-  return user;
+// Compared when the email is unknown, so the answer takes equally long
+const NO_ACCOUNT_HASH = hashPassword(require("crypto").randomBytes(16).toString("hex"));
+const isHr = (role) => role === ROLE.ADMIN || role === ROLE.LIGHT_ADMIN;
+
+// The same email can belong to an employee and to an HR user
+async function findAccounts(email) {
+  const [employees, users] = await Promise.all([
+    employeeRepos.findAll({ where: { email }, raw: true }),
+    userRepos.findAll({ where: { email }, raw: true }),
+  ]);
+  return [...employees, ...users];
 }
 
 const loginUser = catchAsync(async (req, res, next) => {
   const { email, password } = req.body;
-  let user = await checkIsAdminorEmploye(email);
+  const accountKey = `login:${email.toLowerCase()}`;
+  const ipKey = `login-ip:${req.ip}`;
+  countAttempt({ [accountKey]: 10, [ipKey]: 100 });
+
+  // the account whose password matches
+  let user = null;
+  const accounts = (await findAccounts(email)).filter((account) => account.password);
+  for (const account of accounts) {
+    if (await verifyHashPassword(password, account.password)) {
+      user = account;
+      break;
+    }
+  }
+  if (!accounts.length) await verifyHashPassword(password, await NO_ACCOUNT_HASH);
   if (!user) {
-    return next(new AppError("User not found", STATUS_CODE.NOT_FOUND));
+    return next(
+      new AppError("Incorrect email or password", STATUS_CODE.BAD_REQUEST)
+    );
   }
-  //   verify password
-  const verifyPasswrd = await verifyHashPassword(password, user.password);
-  if (!verifyPasswrd) {
-    return next(new AppError("Invalid password", STATUS_CODE.BAD_REQUEST));
-  }
+  forgiveAttempt(accountKey, ipKey);
 
   //   check admin or employe with company contains email
   const company = await companyRepos.findOne({
@@ -90,22 +95,17 @@ const loginUser = catchAsync(async (req, res, next) => {
   });
 
   await userSessionRepos.create({
-    user_id: user.role === ROLE.ADMIN ? user.id : null,
+    user_id: isHr(user.role) ? user.id : null,
     token,
     employee_id: user.role === ROLE.EMPLOYEE ? user.id : null,
   });
 
-  res.cookie("token", token, {
-    httpOnly: true,
-    secure: false,
-    sameSite: "lax",
-    maxAge: 7 * 24 * 60 * 60 * 1000, // ✅ 7 days in milliseconds
-  });
+  const { password: _hash, password_without_hash: _plain, ...safeUser } = user;
   return res.status(STATUS_CODE.CREATED).json({
     status: true,
     message: "user login successfully",
     data: {
-      user: { ...user, ...company },
+      user: { ...safeUser, ...company },
       token,
     },
   });
@@ -113,85 +113,80 @@ const loginUser = catchAsync(async (req, res, next) => {
 
 const forgotPasswordUser = catchAsync(async (req, res, next) => {
   const { email } = req.body;
-  let user = await checkIsAdminorEmploye(email);
-  if (!user) {
-    return next(new AppError("User not found", STATUS_CODE.NOT_FOUND));
-  }
+  countAttempt({
+    [`forgot:${email.toLowerCase()}`]: 5,
+    [`forgot-ip:${req.ip}`]: 50,
+  });
 
-  // check employe suspend or not
-  if (user?.is_suspended) {
+  // Checked before looking for the account, so everyone gets the same answer
+  if (!(await mailWorks())) {
     return next(
       new AppError(
-        "Your account is suspended.Please contact to admin",
-        STATUS_CODE.BAD_REQUEST
+        "We can't send emails right now, so no reset link was sent. Please try again later or ask your HR team.",
+        STATUS_CODE.SERVICE_UNAVAILABLE
       )
     );
   }
 
-  const token = await generateToken(
-    {
-      id: user.id,
-      email: user.email,
-      company_id: user.company_id,
-      role: user.role,
-    },
-    "1h"
-  );
-  /*
-  1. generate link with token and send to email
-  2. save token in database
-  */
-
-  const html = passwordResetEmail({
-    name: [user.first_name, user.last_name].filter(Boolean).join(" "),
-    link: `${process.env.APP_URL}/reset-password?token=${token}`,
-  });
-  await sendEmail({
-    to: user.email,
-    subject: "Reset password for lms account",
-    html,
-  });
+  const accounts = (await findAccounts(email)).filter((account) => !account.is_suspended);
+  for (const user of accounts) {
+    const token = await generateToken(
+      {
+        id: user.id,
+        email: user.email,
+        company_id: user.company_id,
+        role: user.role,
+        purpose: "reset",
+        mark: passwordMark(user),
+      },
+      "1h"
+    );
+    // Not awaited: the answer must not show whether the email has an account
+    sendEmail({
+      to: user.email,
+      subject: "Reset password for lms account",
+      html: passwordResetEmail({
+        name: [user.first_name, user.last_name].filter(Boolean).join(" "),
+        link: `${process.env.APP_URL}/reset-password?token=${token}`,
+      }),
+    }).catch((error) => console.error("Reset email not sent:", error.message));
+  }
 
   res.status(STATUS_CODE.OK).json({
     status: true,
-    message: "Email sent to user email",
-    data: user,
+    message: "If this email has an account, we've sent a link to reset the password.",
+    data: null,
   });
 });
+
+const LINK_EXPIRED = "This link has expired or was already used. Please ask for a new one.";
+
+// What an emailed link says, or null when it is not a valid link of this kind
+const readLink = (token, purpose) => {
+  try {
+    const { sub } = verifyToken(token);
+    return sub?.purpose === purpose ? sub : null;
+  } catch (error) {
+    return null;
+  }
+};
 
 const resetPasswordUser = catchAsync(async (req, res, next) => {
   const { password, token } = req.body;
   // validate token
-  const { id: user_id, role, company_id } = await verifyToken(token)?.sub;
-  console.log({ user_id, role, company_id });
-  const hashPass = await hashPassword(password);
-  if (role === ROLE.ADMIN) {
-    await userRepos.update(
-      {
-        password: hashPass,
-      },
-      {
-        where: {
-          id: user_id,
-          company_id,
-        },
-      }
-    );
-  } else if (role === ROLE.EMPLOYEE) {
-    await employeeRepos.update(
-      {
-        password: hashPass,
-      },
-      {
-        where: {
-          id: user_id,
-          company_id,
-        },
-      }
-    );
-  } else {
-    // skipp
+  const link = readLink(token, "reset");
+  const repo = isHr(link?.role) ? userRepos : employeeRepos;
+  const account =
+    link &&
+    (await repo.findOne({ where: { id: link.id, company_id: link.company_id } }));
+  if (!account || account.is_suspended || link.mark !== passwordMark(account)) {
+    return next(new AppError(LINK_EXPIRED, STATUS_CODE.BAD_REQUEST));
   }
+  account.password = await hashPassword(password);
+  if (isHr(account.role)) account.password_without_hash = null;
+  await account.save();
+  await endSessions(account);
+  disconnectUser(`${account.role}_${account.id}`);
 
   res.status(STATUS_CODE.OK).json({
     status: true,
@@ -201,12 +196,14 @@ const resetPasswordUser = catchAsync(async (req, res, next) => {
 
 const verifyEmployeeCreatePassword = catchAsync(async (req, res, next) => {
   const { password, token } = req.body;
-  const { id: user_id, role } = await verifyToken(token)?.sub;
-  if (role === ROLE.EMPLOYEE) {
+  const link = readLink(token, "invite");
+  if (!link) return next(new AppError(LINK_EXPIRED, STATUS_CODE.BAD_REQUEST));
+  if (link.role === ROLE.EMPLOYEE) {
     // check userId exist or not
     const employee = await employeeRepos.findOne({
       where: {
-        id: user_id,
+        id: link.id,
+        company_id: link.company_id,
       },
     });
     if (!employee) {
@@ -217,10 +214,14 @@ const verifyEmployeeCreatePassword = catchAsync(async (req, res, next) => {
         )
       );
     }
+    if (link.mark !== passwordMark(employee)) {
+      return next(new AppError(LINK_EXPIRED, STATUS_CODE.BAD_REQUEST));
+    }
     employee.password = await hashPassword(password);
     employee.is_email_verified = true;
     employee.is_password_created = true;
     await employee.save();
+    await endSessions(employee);
   } else {
     return next(
       new AppError("User not associated with employee", STATUS_CODE.NOT_FOUND)
@@ -253,12 +254,7 @@ const addNewUser = catchAsync(async (req, res, next) => {
   }
   // check email is already exist or not
   const { email, password } = req.body;
-  const userExist = await userRepos.findOne({
-    where: {
-      email,
-    },
-  });
-  if (userExist) {
+  if ((await findAccounts(email)).length) {
     return next(
       new AppError(
         "User with this email already exist",
@@ -268,9 +264,9 @@ const addNewUser = catchAsync(async (req, res, next) => {
   }
   const hashPass = await hashPassword(password);
   const user = await userRepos.create({
-    ...req.body,
+    ...pick(req.body, ["email", "first_name", "last_name", "phone_number"]),
     password: hashPass,
-    password_without_hash: password,
+    password_without_hash: null,
     role: ROLE.LIGHT_ADMIN,
     company_id,
   });
@@ -283,7 +279,12 @@ const addNewUser = catchAsync(async (req, res, next) => {
 
 // get all user
 const getAllUser = catchAsync(async (req, res, next) => {
-  const { company_id } = req.user;
+  const { company_id, role } = req.user;
+  if (role !== ROLE.ADMIN) {
+    return next(
+      new AppError("You are not authorized to view users", STATUS_CODE.FORBIDDEN)
+    );
+  }
   const users = await userRepos.findAll({
     attributes: [
       "id",
@@ -291,9 +292,7 @@ const getAllUser = catchAsync(async (req, res, next) => {
       "first_name",
       "last_name",
       "phone_number",
-      "password",
       "role",
-      "password_without_hash",
     ],
     where: {
       company_id,
@@ -334,6 +333,8 @@ const deleteNewUser = catchAsync(async (req, res, next) => {
   }
   // delete
   await user.destroy();
+  await endSessions(user);
+  disconnectUser(`${user.role}_${user.id}`);
 
   res.status(STATUS_CODE.OK).json({
     status: true,
@@ -342,16 +343,25 @@ const deleteNewUser = catchAsync(async (req, res, next) => {
 });
 
 const changePassword = catchAsync(async (req, res, next) => {
-  const { password } = req.body;
+  const { password, current_password } = req.body;
   const { id, role, company_id } = req.user;
+
+  const attemptKey = `change:${role}_${id}`;
+  countAttempt({ [attemptKey]: 10 });
+  if (!(await verifyHashPassword(current_password, req.user.password))) {
+    return next(
+      new AppError("Your current password is incorrect", STATUS_CODE.BAD_REQUEST)
+    );
+  }
+  forgiveAttempt(attemptKey);
 
   const hashPass = await hashPassword(password);
 
-  if (role === ROLE.ADMIN) {
+  if (isHr(role)) {
     await userRepos.update(
       {
         password: hashPass,
-        password_without_hash: password,
+        password_without_hash: null,
       },
       {
         where: {
@@ -373,6 +383,9 @@ const changePassword = catchAsync(async (req, res, next) => {
       }
     );
   }
+
+  // log out every other device
+  await endSessions(req.user, bearerToken(req));
 
   res.status(STATUS_CODE.OK).json({
     status: true,

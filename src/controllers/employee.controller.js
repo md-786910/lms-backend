@@ -17,12 +17,14 @@ const {
   employeLeaveRepos,
   leaveRequestRepos,
   activityRepos,
-  prefixRepos,
   extraWorkLeaveBalanceRepos,
+  userRepos,
 } = require("../repository/base");
 const { generateToken } = require("../helpers/jwt");
-const eventEmitter = require("../events/eventEmitter");
-const eventObj = require("../events/events");
+const { endSessions, passwordMark } = require("../helpers/session");
+const { disconnectUser } = require("../config/initsocket");
+const pick = require("../utils/pick");
+const { sendInvite } = require("../helpers/sendInvite");
 const initEmployeeLeave = require("../repository/initEmployeeLeave");
 const {
   applyTypeBalances,
@@ -59,6 +61,71 @@ const getLeaveCycleInfo = (year, cycle) => {
   };
 };
 
+const findOwnEmployee = (id, company_id) =>
+  employeeRepos.findOne({ attributes: ["id"], where: { id, company_id } });
+
+// One email, one login: not used by another employee or by an HR user
+const isEmailTaken = async (email, exceptEmployeeId = null) => {
+  const employee = await employeeRepos.findOne({
+    attributes: ["id"],
+    where: {
+      email,
+      ...(exceptEmployeeId && { id: { [Op.ne]: exceptEmployeeId } }),
+    },
+  });
+  return !!(
+    employee ||
+    (await userRepos.findOne({ attributes: ["id"], where: { email } }))
+  );
+};
+
+// The only fields each employee form may change
+const BASIC_INFO_FIELDS = [
+  "first_name",
+  "last_name",
+  "email",
+  "phone_number",
+  "gender",
+  "martial_status",
+  "date_of_joining",
+  "date_of_birth",
+  "department_id",
+  "designation_id",
+];
+const ADDRESS_FIELDS = ["street", "city", "state", "zip_code", "permanent_address"];
+const PERSONAL_FIELDS = [
+  "emergency_contact_person",
+  "emergency_contact_number",
+  "emergency_contact_relationship",
+  "blood_group",
+  "medical_conditions",
+  "hobbies",
+  "epf_no",
+  "esic_no",
+  "pan_no",
+  "aadhaar_no",
+  "passport_no",
+  "uan_no",
+];
+const SALARY_FIELDS = [
+  "base_salary",
+  "cca",
+  "hra",
+  "is_epf_applicable",
+  "epf",
+  "epf_pension",
+  "epf_admin",
+  "total_allowance",
+  "salary_with_allowance",
+  "total_deduction_allowance",
+  "payable_salary",
+  "bank_account_number",
+  "ifsc_code",
+  "bank_name",
+  "upi_number",
+  "effective_date",
+];
+
 const createEmployee = catchAsync(async (req, res, next) => {
   const { company_id, country_id = 91 } = req.user;
   if (!company_id) {
@@ -67,18 +134,10 @@ const createEmployee = catchAsync(async (req, res, next) => {
     );
   }
   const employee = req.body;
-  const existingEmployee = await employeeRepos.findOne({
-    where: {
-      email: employee.email,
-    },
-    raw: true,
-  });
-
-  // employ is already exist
-  if (existingEmployee) {
+  if (await isEmailTaken(employee.email)) {
     return next(
       new AppError(
-        "Employee with this email already exists with this company",
+        "This email is already used by another login",
         STATUS_CODE.BAD_REQUEST
       )
     );
@@ -93,7 +152,7 @@ const createEmployee = catchAsync(async (req, res, next) => {
     },
   });
   const newEmployee = await employeeRepos.create({
-    ...employee,
+    ...pick(employee, [...BASIC_INFO_FIELDS, "alternate_phone_number"]),
     country_id,
     company_id,
   });
@@ -108,12 +167,8 @@ const createEmployee = catchAsync(async (req, res, next) => {
     email: newEmployee.email,
     company_id,
     role: "employee",
-  });
-
-  // @fire event to employe email
-  eventEmitter.emit(eventObj.ADD_NEW_EMPLOYEE, {
-    employee: JSON.parse(JSON.stringify(newEmployee)),
-    token,
+    purpose: "invite",
+    mark: passwordMark(newEmployee),
   });
 
   // activitu
@@ -131,9 +186,15 @@ const createEmployee = catchAsync(async (req, res, next) => {
     employee_id: newEmployee.id,
   });
 
+  // Last, so a slow or dead mail server can't leave the employee half set up
+  const invite_sent = await sendInvite({ employee: newEmployee, token });
+
   res.status(STATUS_CODE.CREATED).json({
     success: true,
-    message: "Employee created successfully",
+    message: invite_sent
+      ? "Employee added and invitation sent"
+      : "Employee added, but the invitation email could not be sent",
+    invite_sent,
     data: newEmployee,
   });
 });
@@ -152,7 +213,7 @@ const resendInviteEmployee = catchAsync(async (req, res, next) => {
       new AppError("Company ID is required", STATUS_CODE.BAD_REQUEST)
     );
   }
-  const employee = await employeeRepos.findByPk(id);
+  const employee = await employeeRepos.findOne({ where: { id, company_id } });
   if (!employee) {
     return next(new AppError("Employee not found", STATUS_CODE.BAD_REQUEST));
   }
@@ -163,13 +224,18 @@ const resendInviteEmployee = catchAsync(async (req, res, next) => {
     email: employee.email,
     company_id,
     role: "employee",
+    purpose: "invite",
+    mark: passwordMark(employee),
   });
 
-  // @fire event to employe email
-  eventEmitter.emit(eventObj.ADD_NEW_EMPLOYEE, {
-    employee: JSON.parse(JSON.stringify(employee)),
-    token,
-  });
+  if (!(await sendInvite({ employee, token }))) {
+    return next(
+      new AppError(
+        "The invitation could not be sent. Email isn't working right now, please try again later.",
+        STATUS_CODE.SERVICE_UNAVAILABLE
+      )
+    );
+  }
 
   res.status(STATUS_CODE.OK).json({
     success: true,
@@ -262,16 +328,7 @@ const getAllEmployees = catchAsync(async (req, res, next) => {
   }, {});
 
   for (const key in employees) {
-    const department_id = employees[key].department_id;
-    let prefix = await prefixRepos.findOne({
-      attributes: ["name"],
-      where: {
-        company_id,
-        department_id,
-      },
-    });
-    prefix = prefix?.name ?? "EMP";
-    employees[key].employee_no = `${prefix}-${employees[key].id}`;
+    employees[key].employee_no = employees[key].employee_no || `EMP-${employees[key].id}`;
     const yearlyUsed = roundLeave(yearlyUsedByEmployee[employees[key].id] || 0);
     const aggregateStats = buildAggregateLeaveStats({
       employee_id: employees[key].id,
@@ -387,6 +444,8 @@ const suspendEmployee = catchAsync(async (req, res, next) => {
   employee.is_suspended = true;
   employee.last_date_of_work = new Date();
   await employee.save();
+  await endSessions(employee);
+  disconnectUser(`employee_${employee.id}`);
   res.status(STATUS_CODE.OK).json({
     success: true,
     message: "Employee suspended successfully",
@@ -481,25 +540,28 @@ const updateBasicInfoById = catchAsync(async (req, res, next) => {
     );
   }
 
-  // Update employee with req.body data
-  const [upt, _] = await employeeRepos.upsert(
-    {
-      ...req.body,
-      company_id,
-      id,
-    },
-    {
-      where: {
-        company_id,
-        id,
-      },
-    }
-  );
+  // Only this company's own employee
+  const employee = await employeeRepos.findOne({
+    attributes: { exclude: ["password"] },
+    where: { id, company_id },
+  });
+  if (!employee) {
+    return next(new AppError("Employee not found", STATUS_CODE.NOT_FOUND));
+  }
+  if (req.body.email !== employee.email && (await isEmailTaken(req.body.email, id))) {
+    return next(
+      new AppError(
+        "This email is already used by another login",
+        STATUS_CODE.BAD_REQUEST
+      )
+    );
+  }
+  await employee.update(req.body, { fields: BASIC_INFO_FIELDS });
 
   res.status(STATUS_CODE.OK).json({
     success: true,
     message: "Employee basic info updated successfully",
-    data: upt,
+    data: employee,
   });
 });
 
@@ -585,6 +647,11 @@ const updateAddressById = catchAsync(async (req, res, next) => {
     );
   }
 
+  const employee = await findOwnEmployee(id, company_id);
+  if (!employee) {
+    return next(new AppError("Employee not found", STATUS_CODE.NOT_FOUND));
+  }
+
   // Update employee with req.body data
   const addressExist = await employeeAddressRepos.findOne({
     where: {
@@ -594,7 +661,7 @@ const updateAddressById = catchAsync(async (req, res, next) => {
   });
   if (!addressExist) {
     await employeeAddressRepos.create({
-      ...req.body,
+      ...pick(req.body, ADDRESS_FIELDS),
       company_id,
       employee_id: id,
     });
@@ -602,7 +669,7 @@ const updateAddressById = catchAsync(async (req, res, next) => {
     // update
     await employeeAddressRepos.update(
       {
-        ...req.body,
+        ...pick(req.body, ADDRESS_FIELDS),
       },
       {
         where: {
@@ -668,12 +735,26 @@ const uploadDocument = catchAsync(async (req, res, next) => {
     );
   }
 
+  const employee = await findOwnEmployee(id, company_id);
+  if (!employee) {
+    return next(new AppError("Employee not found", STATUS_CODE.NOT_FOUND));
+  }
+
   const documents = req.body;
+
+  // Only files uploaded by this company
+  const fileIds = [...new Set(documents.map((doc) => Number(doc.file_id)))];
+  const ownFiles = await fileRepos.count({ where: { id: fileIds, company_id } });
+  if (ownFiles !== fileIds.length) {
+    return next(
+      new AppError("File not found. Please upload it again.", STATUS_CODE.BAD_REQUEST)
+    );
+  }
 
   for (const docs of documents) {
     try {
       const employeeDocument = await employeeDocumentRepos.create({
-        ...docs,
+        ...pick(docs, ["document_category_id", "document_number", "file_id"]),
         company_id,
         employee_id: id,
       });
@@ -755,6 +836,11 @@ const updatePersonalInfoById = catchAsync(async (req, res, next) => {
     );
   }
 
+  const employee = await findOwnEmployee(id, company_id);
+  if (!employee) {
+    return next(new AppError("Employee not found", STATUS_CODE.NOT_FOUND));
+  }
+
   const personalExist = await EmployeePersonalInformationRepos.findOne({
     where: {
       company_id,
@@ -764,14 +850,14 @@ const updatePersonalInfoById = catchAsync(async (req, res, next) => {
 
   if (!personalExist) {
     await EmployeePersonalInformationRepos.create({
-      ...req.body,
+      ...pick(req.body, PERSONAL_FIELDS),
       company_id,
       employee_id: id,
     });
   } else {
     await EmployeePersonalInformationRepos.update(
       {
-        ...req.body,
+        ...pick(req.body, PERSONAL_FIELDS),
       },
       {
         where: {
@@ -826,6 +912,11 @@ const updateSalaryById = catchAsync(async (req, res, next) => {
       new AppError("Company ID is required", STATUS_CODE.BAD_REQUEST)
     );
   }
+  const employee = await findOwnEmployee(id, company_id);
+  if (!employee) {
+    return next(new AppError("Employee not found", STATUS_CODE.NOT_FOUND));
+  }
+
   const salaryExist = await employeeSalaryRepos.findOne({
     where: {
       company_id,
@@ -834,7 +925,7 @@ const updateSalaryById = catchAsync(async (req, res, next) => {
   });
   if (!salaryExist) {
     await employeeSalaryRepos.create({
-      ...req.body,
+      ...pick(req.body, SALARY_FIELDS),
       bonus: Number(req.body.bonus),
       company_id,
       employee_id: id,
@@ -842,7 +933,7 @@ const updateSalaryById = catchAsync(async (req, res, next) => {
   } else {
     await employeeSalaryRepos.update(
       {
-        ...req.body,
+        ...pick(req.body, SALARY_FIELDS),
         bonus: Number(req.body.bonus),
       },
       {

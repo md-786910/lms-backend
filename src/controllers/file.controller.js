@@ -1,8 +1,7 @@
 const db = require("../models");
-const { employeeDocumentRepos } = require("../repository/base");
 const cloudinaryv2 = require("../utils/cloudinary");
 const fs = require("fs");
-exports.uploadFiles = async (files) => {
+exports.uploadFiles = async (files, owner) => {
   const uploadPromises = files.map(async (file) => {
     const filePath = file.filepath;
     console.log({ filePath });
@@ -17,6 +16,8 @@ exports.uploadFiles = async (files) => {
         file_name: file.originalFilename,
         file_path: cloudinaryResponse.secure_url,
         cloudinary_id: cloudinaryResponse.public_id,
+        company_id: owner.company_id,
+        employee_id: owner.role === "employee" ? owner.id : null,
       });
 
       // Remove the file from the local `uploads/` directory after successful upload
@@ -51,29 +52,6 @@ exports.uploadFiles = async (files) => {
   } catch (error) {
     console.log({ error });
     throw new Error(error.message);
-  }
-};
-
-// Function to get file by ID
-exports.getFileById = async (id) => {
-  try {
-    const file = await employeeDocumentRepos.findByPk(id);
-    if (!file) {
-      throw new Error("File not found");
-    }
-    return file;
-  } catch (err) {
-    throw new Error("Error fetching file: " + err.message);
-  }
-};
-
-// Function to get all files
-exports.getAllFiles = async () => {
-  try {
-    const files = await employeeDocumentRepos.findAll();
-    return files;
-  } catch (err) {
-    throw new Error("Error fetching files: " + err.message);
   }
 };
 

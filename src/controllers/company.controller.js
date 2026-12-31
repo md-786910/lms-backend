@@ -5,11 +5,13 @@ const {
   companyRepos,
   userRepos,
   userSessionRepos,
+  employeeRepos,
   countryRepos,
   industryRepos,
 } = require("../repository/base");
 const sequelize = require("sequelize");
 const { generateToken, hashPassword } = require("../helpers/jwt");
+const pick = require("../utils/pick");
 const AppError = require("../utils/appError");
 const initCompanyDefault = require("../repository/initCompanyDefault");
 const Op = sequelize.Op;
@@ -43,7 +45,16 @@ exports.createCompany = catchAsync(async (req, res, next) => {
   try {
     // @start transaction
     const companyCreate = await companyRepos.create(
-      { ...company_obj },
+      pick(company_obj, [
+        "company_name",
+        "company_size",
+        "logo",
+        "industry_id",
+        "company_website",
+        "country_id",
+        "subscribe_newsletter",
+        "terms_accepted",
+      ]),
       { transaction }
     );
 
@@ -53,7 +64,10 @@ exports.createCompany = catchAsync(async (req, res, next) => {
         email: user.email,
       },
     });
-    if (isUserExist) {
+    const isEmployee = await employeeRepos.findOne({
+      where: { email: user.email },
+    });
+    if (isUserExist || isEmployee) {
       await transaction.rollback();
       return res.status(STATUS_CODE.BAD_REQUEST).json({
         status: false,
@@ -65,9 +79,18 @@ exports.createCompany = catchAsync(async (req, res, next) => {
     const hashPass = await hashPassword(user.password);
     const newUser = await userRepos.create(
       {
-        ...user,
+        ...pick(user, [
+          "first_name",
+          "last_name",
+          "email",
+          "phone_number",
+          "phone_country_code",
+          "job_title",
+        ]),
+        role: "admin",
         company_id: companyCreate.id,
         password: hashPass,
+        password_without_hash: null,
       },
       { transaction }
     );
@@ -94,13 +117,6 @@ exports.createCompany = catchAsync(async (req, res, next) => {
     // @just initialization company with default setup
     await initCompanyDefault(companyCreate.id);
     // end
-
-    res.cookie("token", token, {
-      httpOnly: true,
-      secure: false,
-      sameSite: "lax",
-      maxAge: 7 * 24 * 60 * 60 * 1000, // ✅ 7 days in milliseconds
-    });
 
     return res.status(STATUS_CODE.CREATED).json({
       status: true,
@@ -217,7 +233,15 @@ exports.updateCompany = async (req, res) => {
       }
     );
 
-    const [updated] = await companyRepos.update(req.body, {
+    const [updated] = await companyRepos.update(
+      pick(req.body, [
+        "company_name",
+        "logo",
+        "company_website",
+        "tax_no",
+        "address",
+        "subscribe_newsletter",
+      ]), {
       where: { id: company_id },
     });
 

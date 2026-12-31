@@ -1,10 +1,12 @@
+const production = process.env.NODE_ENV === "production";
+
 module.exports = {
   apps: [
     {
       name: "app",
       script: "npm",
-      args: "run dev",
-      watch: true, // or disable in production
+      args: production ? "start" : "run dev",
+      watch: !production,
       ignore_watch: ["node_modules", "logs", "uploads", "temp", "document"],
       watch_options: {
         followSymlinks: false,

@@ -11,6 +11,12 @@ module.exports = (sequelize, DataTypes) => {
       //   onDelete: "SET NULL",
       // });
     }
+
+    // passwords never leave the server
+    toJSON() {
+      const { password, password_without_hash, ...user } = super.toJSON();
+      return user;
+    }
   }
   User.init(
     {
